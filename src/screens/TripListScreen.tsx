@@ -4,6 +4,7 @@ import { Amount } from '../components/Amount';
 import { AppBar, BarButton } from '../components/AppBar';
 import { Icon } from '../components/Icon';
 import { Sheet } from '../components/Sheet';
+import { ThemeSheet } from '../components/ThemeSheet';
 import { noAutofill } from '../components/Inputs';
 import { computeOutstanding } from '../core/settle';
 import { currencyOf, formatMoney, isUsableRate } from '../core/currency';
@@ -20,6 +21,7 @@ export function TripListScreen({ archived = false }: { archived?: boolean }) {
   const navigate = useNavigate();
   const state = useTripStore();
   const [creating, setCreating] = useState(false);
+  const [theming, setTheming] = useState(false);
 
   const { trips, archivedCount } = useMemo(() => {
     const all = Object.values(state.trips).sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
@@ -37,10 +39,15 @@ export function TripListScreen({ archived = false }: { archived?: boolean }) {
         back={archived ? '/' : undefined}
         action={
           archived ? undefined : (
-            <BarButton icon="settings" label="ตั้งค่า" onClick={() => navigate('/settings')} />
+            <>
+              <BarButton icon="palette" label="เปลี่ยนธีม" onClick={() => setTheming(true)} />
+              <BarButton icon="settings" label="ตั้งค่า" onClick={() => navigate('/settings')} />
+            </>
           )
         }
       />
+
+      <ThemeSheet open={theming} onClose={() => setTheming(false)} />
 
       {!archived && <QuickRateStrip />}
 

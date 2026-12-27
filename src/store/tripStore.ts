@@ -12,7 +12,7 @@ import type {
   Waiver,
 } from '../core/types';
 import { computeOutstanding, type Outstanding } from '../core/settle';
-import { type AppData, type PhotoBundle, mergeData, parse, photoIdsOf, serialize } from './export';
+import { type AppData, type PhotoBundle, mergeData, parse, photoIdsOf, repairLinks, serialize } from './export';
 import { clearPhotos, loadPhoto, pruneOrphanPhotos, savePhoto } from './photos';
 import { blobToDataUrl, dataUrlToBlob } from '../lib/image';
 import { newId, todayISO } from './ids';
@@ -80,7 +80,10 @@ export interface TripState {
   clearDraft: (key: string) => void;
 
   exportJSON: () => Promise<string>;
-  importJSON: (json: string, mode: 'merge' | 'replace') => Promise<{ ok: boolean; error?: string }>;
+  importJSON: (
+    json: string,
+    mode: 'merge' | 'replace',
+  ) => Promise<{ ok: boolean; error?: string; unknownMembers?: number }>;
   resetAll: () => void;
 }
 
@@ -428,8 +431,10 @@ export const useTripStore = create<TripState>()(
         const result = parse(json);
         if (!result.data) return { ok: false, error: result.error };
         const incoming = result.data;
-        const merged =
-          mode === 'replace' ? incoming : mergeData(toAppData(getState()), incoming);
+        // ซ่อมหลังรวม คนที่ไฟล์อ้างถึงอาจมีตัวจริงอยู่ในเครื่องนี้แล้ว
+        const { data: merged, added } = repairLinks(
+          mode === 'replace' ? incoming : mergeData(toAppData(getState()), incoming),
+        );
 
         // เขียนรูปกลับก่อนค่อยเปลี่ยน state ไม่งั้นจอจะ render บิลที่ชี้ไปหารูปที่ยังไม่มี
         await restorePhotos(result.photos);
@@ -441,7 +446,7 @@ export const useTripStore = create<TripState>()(
           waivers: byId(merged.waivers),
         });
         if (mode === 'replace') void sweepPhotos();
-        return { ok: true };
+        return added > 0 ? { ok: true, unknownMembers: added } : { ok: true };
       },
 
       resetAll: () => {

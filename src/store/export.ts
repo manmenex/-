@@ -1,4 +1,4 @@
-import type { Bill, Member, Settlement, Trip, Waiver } from '../core/types';
+import type { Bill, Member, Settlement, Split, Trip, Waiver } from '../core/types';
 
 /**
  * export.ts — backup / ย้ายเครื่อง ด้วยไฟล์ JSON
@@ -89,7 +89,7 @@ function isSplit(value: unknown): boolean {
     case 'personal':
       return typeof value.memberId === 'string';
     case 'equal':
-      return isArray(value.memberIds);
+      return isArray(value.memberIds) && value.memberIds.every((id) => typeof id === 'string');
     case 'byUnit':
       return isNumberMap(value.units);
     case 'byRatio':
@@ -114,7 +114,11 @@ export function findBrokenRecord(file: Record<string, unknown[]>): string | null
   for (const trip of file.trips as Record<string, unknown>[]) {
     const rates = isRecord(trip.rates) ? Object.values(trip.rates) : [];
     if (!rates.every(isRate)) return `ทริป "${trip.name ?? '-'}" มีอัตราแลกเปลี่ยนที่ใช้ไม่ได้`;
+    if (typeof trip.name !== 'string') return 'มีทริปที่ไม่มีชื่อ';
     if (!isArray(trip.memberIds)) return `ทริป "${trip.name ?? '-'}" ไม่มีรายชื่อสมาชิก`;
+  }
+  for (const member of file.members as Record<string, unknown>[]) {
+    if (typeof member.name !== 'string') return 'มีสมาชิกที่ไม่มีชื่อ';
   }
   for (const bill of file.bills as Record<string, unknown>[]) {
     const items = bill.items;
@@ -131,7 +135,9 @@ export function findBrokenRecord(file: Record<string, unknown[]>): string | null
           isSplit(item.split),
       ) &&
       isArray(payers) &&
-      payers.every((payer) => isRecord(payer) && isAmount(payer.amount)) &&
+      payers.every(
+        (payer) => isRecord(payer) && typeof payer.memberId === 'string' && isAmount(payer.amount),
+      ) &&
       isAdjustment(bill.discount) &&
       isAdjustment(bill.serviceCharge) &&
       isAdjustment(bill.vat) &&
@@ -142,9 +148,92 @@ export function findBrokenRecord(file: Record<string, unknown[]>): string | null
   for (const key of ['settlements', 'waivers']) {
     for (const entry of file[key] as Record<string, unknown>[]) {
       if (!isAmount(entry.amount) || entry.amount === 0) return 'มีรายการคืนเงินที่ยอดใช้ไม่ได้';
+      if (typeof entry.fromMemberId !== 'string' || typeof entry.toMemberId !== 'string') {
+        return 'มีรายการคืนเงินที่ไม่บอกว่าใครโอนให้ใคร';
+      }
     }
   }
   return null;
+}
+
+export const UNKNOWN_MEMBER = 'ไม่ทราบชื่อ';
+export const RECOVERED_TRIP = 'ทริปที่กู้จากไฟล์';
+
+/**
+ * ซ่อมข้อมูลที่ชี้ไปหาคนหรือทริปที่ไม่มีอยู่
+ *
+ * ยอดของคนที่ไม่มีในรายชื่อยังถูกนับ แต่ไม่มีหน้าไหนแสดงให้เห็น เงินเลยหายไปเฉยๆ
+ * ไม่ปฏิเสธทั้งไฟล์ เพราะอาจเป็นไฟล์สำรองใบเดียวที่ผู้ใช้มี และไม่ตัดบิลทิ้ง
+ * แต่เพิ่มคนชื่อ "ไม่ทราบชื่อ" ให้ยอดมีเจ้าของ แล้วบอกให้ไปแก้ชื่อเอง
+ */
+export function repairLinks(data: AppData): { data: AppData; added: number } {
+  const trips = new Map(data.trips.map((trip) => [trip.id, trip]));
+  const members = new Map(data.members.map((member) => [member.id, member]));
+  const listed = new Map(data.trips.map((trip) => [trip.id, new Set(trip.memberIds)]));
+  let added = 0;
+
+  const need = (tripId: string, ids: (string | undefined)[]) => {
+    if (!trips.has(tripId)) {
+      trips.set(tripId, {
+        id: tripId,
+        name: RECOVERED_TRIP,
+        createdAt: new Date(0).toISOString(),
+        memberIds: [],
+      });
+      listed.set(tripId, new Set(data.members.filter((m) => m.tripId === tripId).map((m) => m.id)));
+    }
+    const list = listed.get(tripId)!;
+    for (const id of ids) {
+      if (id === undefined || id === null) continue;
+      if (!members.has(id)) {
+        members.set(id, { id, tripId, name: UNKNOWN_MEMBER, colorSeed: list.size });
+        added += 1;
+      }
+      list.add(id);
+    }
+  };
+
+  for (const bill of data.bills) {
+    need(bill.tripId, [
+      ...bill.payers.map((payer) => payer.memberId),
+      ...bill.items.flatMap((item) => peopleIn(item.split)),
+      bill.treatedBy,
+      bill.roundingTargetId,
+    ]);
+  }
+  for (const entry of [...data.settlements, ...data.waivers]) {
+    need(entry.tripId, [entry.fromMemberId, entry.toMemberId]);
+  }
+
+  return {
+    added,
+    data: {
+      ...data,
+      members: [...members.values()].map((member) =>
+        Number.isFinite(member.colorSeed) ? member : { ...member, colorSeed: 0 },
+      ),
+      // ชื่อในรายชื่อที่ไม่มีตัวคนและไม่มีบิลไหนอ้างถึง ไม่มีอะไรให้กู้ ตัดออกได้
+      trips: [...trips.values()].map((trip) => ({
+        ...trip,
+        memberIds: [...listed.get(trip.id)!].filter((id) => members.has(id)),
+      })),
+    },
+  };
+}
+
+function peopleIn(split: Split): string[] {
+  switch (split.mode) {
+    case 'personal':
+      return [split.memberId];
+    case 'equal':
+      return split.memberIds;
+    case 'byUnit':
+      return Object.keys(split.units);
+    case 'byRatio':
+      return Object.keys(split.ratios);
+    case 'excluded':
+      return [];
+  }
 }
 
 export function parse(json: string): ParseResult {

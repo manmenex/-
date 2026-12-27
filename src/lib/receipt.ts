@@ -66,12 +66,40 @@ export function fillMissingLines(base: ReceiptLine[], extra: ReceiptLine[]): Rec
   return [...base, ...rows].sort((a, b) => a.y - b.y);
 }
 
+/**
+ * เติมเลขจำนวนที่รอบแรกมองข้าม ด้วยผลอ่านอีกรอบของรูปเดียวกัน
+ *
+ * เลขตัวเดียวโดดๆ กลางบรรทัดเป็นสิ่งที่ตัวอ่านข้ามบ่อยที่สุด
+ * เติมเฉพาะเลขนับ และเฉพาะตรงที่รอบแรกว่างอยู่ ห้ามแตะตัวเลขเงิน
+ */
+export function fillMissingCounts(base: ReceiptLine[], extra: ReceiptLine[]): ReceiptLine[] {
+  return base.map((line) => {
+    const words = line.words ?? [];
+    const near = (line.height ?? 0) * 0.5;
+    const found = extra
+      .filter((other) => Math.abs(other.y - line.y) <= near)
+      .flatMap((other) => other.words ?? [])
+      .filter(
+        (word) =>
+          COUNT_WORD.test(word.text) &&
+          words.every((known) => word.x1 < known.x0 || word.x0 > known.x1),
+      );
+    if (found.length === 0) return line;
+    return { ...line, words: [...words, ...found].sort((a, b) => a.x0 - b.x0) };
+  });
+}
+
 export interface ReceiptItem {
   name: string;
   quantity: number;
   unitPrice: Money;
   /** ยอดที่พิมพ์อยู่บนบรรทัดนั้นจริงๆ */
   lineTotal: Money;
+  /**
+   * ใบนี้มีช่องจำนวน แต่บรรทัดนี้อ่านเลขไม่เห็นหรือหารราคาไม่ลงตัว
+   * จำนวนที่ใส่ให้จึงเป็นแค่ค่าตั้งต้น ยอดรวมตรวจให้ไม่ได้ ต้องให้คนดูกับใบจริง
+   */
+  quantityUnsure?: boolean;
 }
 
 export interface ParsedReceipt {
@@ -335,10 +363,11 @@ export function isReferenceNumber(text: string): boolean {
  * ซึ่งเป็นตัวที่ทำให้ผลรวมสะสมเพี้ยนจนหาจุดตัดรายการไม่เจอ
  */
 function isTableHeader(text: string): boolean {
-  if (ITEM_COUNT.test(text)) return false;
-  const lower = text.toLowerCase();
+  // ภาษาไทยโดนซอยเป็น "จ ํ า น ว น" ต้องยุบช่องว่างก่อน ไม่งั้นไม่มีวันรู้จักหัวตาราง
+  const lower = text.toLowerCase().replace(/\s+/g, '');
+  if (ITEM_COUNT.test(text) || ITEM_COUNT.test(lower)) return false;
   const naming = /สินค้า|รายการ|description|item/.test(lower);
-  const measuring = /ราคา|จำนวน|qty|quantity|amount|price|total|unit/.test(lower);
+  const measuring = /ราคา|จำนวน|จํานวน|qty|quantity|amount|price|total|unit/.test(lower);
   return naming && measuring;
 }
 
@@ -477,6 +506,9 @@ interface NumberColumns {
   sequence?: number;
 }
 
+/** เลขนับเรียงตรงกันมาครึ่งใบ แต่อ่านหายเกินกว่าจะสรุปว่าเป็นคอลัมน์จำนวน */
+const HALF_SEEN = 0.5;
+
 /**
  * หาว่าคอลัมน์เลขสั้นๆ ในตารางคืออะไร: จำนวนที่สั่ง หรือลำดับที่
  *
@@ -492,7 +524,7 @@ function detectNumberColumns(
   rows: Row[],
   columns: Columns,
   header: ReceiptLine | undefined,
-): NumberColumns {
+): NumberColumns & { doubtful: boolean } {
   // นับทุกแถวก่อนถึงบรรทัดสรุปแรก แถวท้ายบิลไม่มีเลขนับ จะดึงสัดส่วนให้ตก
   const ends = rows.findIndex(
     (row, index) => index >= 2 && ENDS_ITEMS.includes(classify(nameFrom(row.line, columns))),
@@ -508,14 +540,17 @@ function detectNumberColumns(
     }
   }
 
+  let doubtful = false;
   const result: NumberColumns = {};
   const candidates = clusterPositions(spots, columns.tolerance).sort((a, b) => b.count - a.count);
   for (const { center } of candidates) {
     const values = itemRows.map((row) => countIn(row.line, center, columns.tolerance));
     const role = roleOf(values, itemRows, headerRole(header, center, columns.tolerance));
     if (role && result[role] === undefined) result[role] = center;
+    const present = values.filter((value) => value !== null).length;
+    if (!role && present >= COUNT_MIN_ROWS && present / values.length >= HALF_SEEN) doubtful = true;
   }
-  return result;
+  return { ...result, doubtful: doubtful && result.quantity === undefined };
 }
 
 const SEQUENCE_HEAD = /ลำดับ|^ที่$|^no\.?$|^#$|^item\s*no/i;
@@ -604,6 +639,22 @@ function looksLikeCounts(values: (number | null)[], amounts: Money[]): boolean {
   return divides / present.length >= COUNT_DIVIDES;
 }
 
+/** ช่องจำนวนว่าง หรือเลขที่อ่านได้ใช้แบ่งราคาไม่ลงตัว */
+const isUnsure = (seen: number | null | undefined, used: number) =>
+  seen === null || seen === undefined || seen !== used;
+
+/** แก้จำนวนของรายการที่อ่านไม่ชัด ยอดของบรรทัดคงเดิม */
+export function withQuantity(parsed: ParsedReceipt, at: number, quantity: number): ParsedReceipt {
+  return {
+    ...parsed,
+    items: parsed.items.map((item, index) => {
+      if (index !== at) return item;
+      const split = splitLineTotal(item.lineTotal, Math.max(1, quantity));
+      return { ...item, quantity: split.quantity, unitPrice: split.unitPrice, quantityUnsure: undefined };
+    }),
+  };
+}
+
 /**
  * เปลี่ยนความหมายของเลขหน้ารายการตามที่ผู้ใช้บอก
  * ยอดของแต่ละบรรทัดไม่เปลี่ยน เปลี่ยนแค่ว่าจะแบ่งเป็นกี่ชิ้น
@@ -617,7 +668,13 @@ export function withNumberRole(parsed: ParsedReceipt, role: NumberRole): ParsedR
     items: parsed.items.map((item, index) => {
       const count = role === 'quantity' ? (column.values[index] ?? 1) : 1;
       const split = splitLineTotal(item.lineTotal, count);
-      return { ...item, quantity: split.quantity, unitPrice: split.unitPrice };
+      return {
+        ...item,
+        quantity: split.quantity,
+        unitPrice: split.unitPrice,
+        quantityUnsure:
+          (role === 'quantity' && isUnsure(column.values[index], split.quantity)) || undefined,
+      };
     }),
   };
 }
@@ -690,7 +747,7 @@ function parseByColumn(lines: ReceiptLine[], columns: Columns): ParsedReceipt {
   if (rows.length === 0) return result;
 
   // ต้องรู้ก่อนว่าคอลัมน์จำนวนอยู่ตรงไหน ชื่อรายการจะได้ไม่เอาเลขจำนวนไปด้วย
-  const numbers = detectNumberColumns(rows, columns, headerAt >= 0 ? lines[headerAt] : undefined);
+  const { doubtful, ...numbers } = detectNumberColumns(rows, columns, headerAt >= 0 ? lines[headerAt] : undefined);
   const withCount: Columns = { ...columns, ...numbers };
 
   const split = findSubtotalSplit(rows, (row) => nameFrom(row.line, withCount));
@@ -758,7 +815,12 @@ function parseByColumn(lines: ReceiptLine[], columns: Columns): ParsedReceipt {
       withCount.quantity === undefined
         ? null
         : countIn(row.line, withCount.quantity, columns.tolerance);
-    result.items.push(toItem(label, row.amount, row.unitPrice, counted));
+    const item = toItem(label, row.amount, row.unitPrice, counted);
+    // มีราคาต่อหน่วยหารลงตัวแล้ว จำนวนพิสูจน์ได้ ไม่ต้องสงสัย
+    const proven = row.unitPrice !== null && row.unitPrice * item.quantity === row.amount;
+    const missed = withCount.quantity !== undefined && isUnsure(counted, item.quantity);
+    if (!proven && (missed || doubtful)) item.quantityUnsure = true;
+    result.items.push(item);
     shownValues.push(shown === undefined ? null : countIn(row.line, shown, columns.tolerance));
   }
   if (shown !== undefined) {
@@ -862,15 +924,32 @@ function parseByColumn(lines: ReceiptLine[], columns: Columns): ParsedReceipt {
   });
 
   /**
-   * จุดตัดที่อ่านคำว่า "รวม" ไม่ออก แล้วยังมีบรรทัดหน้าตาเป็นสินค้าตามมาอีก
-   * อาจเป็นแค่สินค้าที่ราคาบังเอิญเท่ากับผลรวมข้างบน ยืนยันไม่ได้ว่าอ่านครบ
+   * จุดตัดที่ไม่มีคำบอกว่าเป็นยอดรวม อาจเป็นแค่สินค้าที่ราคาบังเอิญเท่ากับผลบวกข้างบน
+   * ("10 + 70 + 80" แล้วจานถัดมาราคา 160) ใบที่บรรทัดยอดรวมหลุดไปจะผิดครึ่งหนึ่ง
+   * แล้วบอกว่าตรงกัน จึงต้องมีบรรทัดอื่นที่อ่านชื่อออกมายืนยันยอดเดียวกันก่อน
    */
-  const guessedSplit =
-    hasSplit &&
-    classify(nameFrom(rows[boundary].line, withCount)) === null &&
-    itemRows.length <= 2 &&
-    netTotal === undefined &&
-    result.vat === undefined;
+  const boundaryName = hasSplit ? nameFrom(rows[boundary].line, withCount) : '';
+  const letters = boundaryName.replace(/[^\p{L}]/gu, '').length;
+  const confirmed =
+    netTotal !== undefined ||
+    result.vat !== undefined ||
+    result.serviceCharge !== undefined ||
+    // ยอดเดิมพิมพ์ซ้ำอีกบรรทัด (ใบกำกับภาษีจริง: อ่านชื่อเพี้ยนทั้งสองบรรทัด)
+    (itemRows.length >= 3 &&
+      restRows.slice(1).some((row) => row.amount === restRows[0].amount)) ||
+    // เหลือเศษตัวอักษรนิดเดียวใต้รายการหลายบรรทัด คือคำว่ารวมที่อ่านขาด (ใบ Thong-Urai)
+    (letters <= 3 && itemRows.length >= 4);
+  const guessedSplit = hasSplit && !soundsLikeTotal(boundaryName) && !confirmed;
+
+  /** บรรทัดที่เขียนว่ายอดรวมชัดๆ แต่ยอดไม่ตรงกับยอดไหนที่คิดได้เลย */
+  const contradicted = restRows.some(
+    (row) =>
+      ENDS_ITEMS.includes(classify(nameFrom(row.line, withCount))) &&
+      Math.abs(row.amount) > accounted,
+  );
+  const doubtfulFee = [...feeRows, ...restRows].some((row) =>
+    isDoubtfulFee(nameFrom(row.line, withCount), Math.abs(row.amount), itemsNet, result),
+  );
 
   // คูปองท้ายสินค้าต้องส่งต่อเป็นส่วนลดด้วย ไม่งั้นใส่ลงบิลแล้วยอดเกินเสมอ
   if (itemDiscount > 0) result.discount = (result.discount ?? 0) + itemDiscount;
@@ -878,6 +957,8 @@ function parseByColumn(lines: ReceiptLine[], columns: Columns): ParsedReceipt {
   result.reconciled =
     result.items.length > 0 &&
     !guessedSplit &&
+    !contradicted &&
+    !doubtfulFee &&
     itemsNet === (subtotal ?? itemsNet) &&
     result.total !== undefined &&
     expected === result.total &&
@@ -910,6 +991,44 @@ function findSubtotalSplit(rows: Row[], nameOf: (row: Row) => string): number | 
     running += row.amount;
   }
   return found;
+}
+
+/** ไม่มีชื่อเลย หรือยังเหลือคำว่ารวมให้เห็น แม้ตัวอื่นจะอ่านเพี้ยน */
+function soundsLikeTotal(name: string): boolean {
+  if (classify(name) !== null) return true;
+  return !/\p{L}{2}/u.test(name) || /รวม|สุทธิ|ทั้งสิ้น|total/i.test(name);
+}
+
+/** ค่าบริการกับภาษีไม่เคยเกินส่วนนี้ของค่าอาหาร เกินแปลว่าน่าจะเป็นสินค้า */
+const FEE_CEILING = 0.3;
+/** คำที่อยู่บนบรรทัดค่าธรรมเนียมจริงๆ ตัดออกแล้วยังเหลือชื่ออีกยาว = น่าสงสัย */
+const FEE_VOCABULARY =
+  /ภาษี|มูลค่า|เพิ่ม|ค่าบริการ|เซอร์วิส|ค่าทิป|service|charge|sales?|state|city|local|tax|vat|gst|svc|gratuity|grat|suggested|included?|amount|total|รวม|แล้ว|ยอด|บาท|thb/gi;
+
+/**
+ * บรรทัดที่ขึ้นต้นเหมือนค่าธรรมเนียม แต่อาจเป็นชื่อสินค้า เช่น "Service Dog Biscuit"
+ *
+ * ตัดสินจากชื่ออย่างเดียวไม่ได้ เพราะ "Service Chorge" ที่อ่านเพี้ยนก็หน้าตาแบบเดียวกัน
+ * จึงให้ยอดช่วยยืนยัน: ค่าธรรมเนียมจริงเป็นเปอร์เซ็นต์ลงตัวของค่าอาหาร
+ * ยืนยันไม่ได้ก็แค่ไม่บอกว่า "ตรงกัน" ให้คนดูเอง
+ */
+function isDoubtfulFee(
+  name: string,
+  value: Money,
+  items: Money,
+  fees: Pick<ParsedReceipt, 'discount' | 'serviceCharge'>,
+): boolean {
+  const kind = classify(name);
+  if (kind !== 'service' && kind !== 'vat') return false;
+  if (value > items * FEE_CEILING) return true;
+  if (/[\d%]/.test(name)) return false;
+  if (name.replace(FEE_VOCABULARY, '').replace(/[^\p{L}]/gu, '').length < 4) return false;
+  const net = items - (fees.discount ?? 0);
+  const bases = [items, net, items + (fees.serviceCharge ?? 0), net + (fees.serviceCharge ?? 0)];
+  return !bases.some((base) => {
+    const percent = Math.round((value * 100) / base);
+    return percent >= 1 && Math.abs(value * 100 - base * percent) <= 200;
+  });
 }
 
 /** จำนวนตัวอักษรที่มากพอจะบอกว่านี่คือชื่อสินค้า ไม่ใช่คำว่า "รวม" */
@@ -1051,6 +1170,7 @@ function parseByText(lines: ReceiptLine[]): ParsedReceipt {
   let netTotal: Money | undefined;
   let subTotal: Money | undefined;
   let sawSummary = false;
+  const fees: { label: string; value: Money }[] = [];
 
   for (const line of lines) {
     const text = collapse(line.text);
@@ -1063,6 +1183,7 @@ function parseByText(lines: ReceiptLine[]): ParsedReceipt {
       sawSummary = true;
       if (amount === null) continue;
       const value = Math.abs(amount);
+      fees.push({ label, value });
       if (kind === 'net') netTotal ??= value;
       else if (kind === 'subtotal') subTotal ??= value;
       else if (kind === 'sub') {
@@ -1108,7 +1229,10 @@ function parseByText(lines: ReceiptLine[]): ParsedReceipt {
     (result.serviceCharge ?? 0) +
     (taxInside ? 0 : (result.vat ?? 0));
   result.reconciled =
-    result.items.length > 0 && result.total !== undefined && expected === result.total;
+    result.items.length > 0 &&
+    result.total !== undefined &&
+    expected === result.total &&
+    !fees.some((fee) => isDoubtfulFee(fee.label, fee.value, itemsTotal, result));
   return result;
 }
 
@@ -1175,6 +1299,8 @@ function classify(label: string): SummaryKind | null {
   const candidates = [
     normalized,
     normalized.replace(/^\d{1,2}\s+/, ''),
+    // "ค่าบริกา ร 10%" ช่องว่างกลางคำไทยมาจากตัวอ่าน ไม่ใช่จากใบเสร็จ
+    normalized.replace(/([\u0E00-\u0E7F])\s+(?=[\u0E00-\u0E7F])/g, '$1'),
     // ใบเสร็จบางเจ้าขึ้นต้นบรรทัดส่วนลดด้วยขีด ต้องยังจับได้
     normalized.replace(/^[-\u2013\u2014\u2022*]\s*/, ''),
   ];
@@ -1192,12 +1318,15 @@ function classify(label: string): SummaryKind | null {
   return null;
 }
 
+/** ชื่ออาหารกับชื่อย่านที่ขึ้นต้นเหมือนบรรทัดสรุปพอดี */
+const NOT_SUMMARY = /^(?:รวมมิตร|ภาษีเจริญ)/;
+
 /**
  * ขึ้นต้นด้วยคำนี้ และคำจบตรงนั้นจริง
  * "gratin" ไม่ใช่ gratuity, "taxi" ไม่ใช่ tax และ "โอนิกิริ" ไม่ใช่การโอนเงิน
  */
 function startsWithWord(text: string, word: string): boolean {
-  if (!text.startsWith(word) || text.startsWith('รวมมิตร')) return false;
+  if (!text.startsWith(word) || NOT_SUMMARY.test(text)) return false;
   const next = text.slice(word.length, word.length + 1);
   if (/^\p{M}$/u.test(next)) return false;
   return !(/[a-z]$/.test(word) && /^[a-z]$/.test(next));

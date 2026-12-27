@@ -1,4 +1,4 @@
-import { findBrokenRecord, type AppData } from '../store/export';
+import { findBrokenRecord, repairLinks, type AppData } from '../store/export';
 import type { Bill } from '../core/types';
 import { remapSplit } from './remapBill';
 
@@ -41,7 +41,7 @@ export function compactIds(data: AppData): AppData {
  * และลำดับตอน sort ยังเหมือนเดิม เศษสตางค์จึงไม่ย้ายคน
  */
 export function adoptIds(data: AppData, token: string): AppData {
-  return remapIds(data, `sh${hashText(token)}-`);
+  return remapIds(data, `sh${hashText(payloadOf(token))}-`);
 }
 
 function hashText(text: string): string {
@@ -145,19 +145,49 @@ export async function encodeShare(data: AppData): Promise<string> {
     new TextEncoder().encode(json),
     new CompressionStream('deflate-raw'),
   );
-  return toBase64Url(packed);
+  return seal(toBase64Url(packed));
+}
+
+/**
+ * หน้าลิงก์มีความยาวกับรหัสตรวจของเนื้อหา: "2.<ยาว>.<รหัส>.<เนื้อหา>"
+ *
+ * วางไว้หน้าสุดเพราะแอปแชตตัดที่ท้าย จะได้ยังรู้ว่าเดิมยาวเท่าไหร่
+ * จับลิงก์ที่ขาดหรือเพี้ยนระหว่างส่งได้ แต่ไม่ใช่ลายเซ็น คนตั้งใจปลอมยังทำได้
+ */
+function seal(payload: string): string {
+  return `2.${payload.length.toString(36)}.${hashText(payload)}.${payload}`;
+}
+
+const SEALED = /^2\.([0-9a-z]+)\.([0-9a-z]+)\.(.*)$/s;
+
+export type LinkCheck = 'ok' | 'truncated' | 'damaged';
+
+/** ลิงก์นี้มาครบไหม ลิงก์แบบเก่าไม่มีรหัสตรวจ ถือว่าครบไว้ก่อน */
+export function checkLink(token: string): LinkCheck {
+  const sealed = SEALED.exec(token);
+  if (!sealed) return /^2(\.|$)/.test(token) ? 'truncated' : 'ok';
+  const length = parseInt(sealed[1], 36);
+  if (sealed[3].length < length) return 'truncated';
+  return hashText(sealed[3].slice(0, length)) === sealed[2] ? 'ok' : 'damaged';
+}
+
+/** เนื้อหาล้วนๆ ตัดหัว และตัดของที่แอปแชตแถมต่อท้าย เช่นจุดหรือวงเล็บปิด */
+function payloadOf(token: string): string {
+  const sealed = SEALED.exec(token);
+  return sealed ? sealed[3].slice(0, parseInt(sealed[1], 36)) : token;
 }
 
 export async function decodeShare(token: string): Promise<AppData | null> {
+  if (checkLink(token) !== 'ok') return null;
   try {
-    const raw = await through(fromBase64Url(token), new DecompressionStream('deflate-raw'));
+    const raw = await through(fromBase64Url(payloadOf(token)), new DecompressionStream('deflate-raw'));
     const parsed = JSON.parse(new TextDecoder().decode(raw));
     if (parsed?.v !== SHARE_VERSION) return null;
     const data = parsed.d as AppData;
     for (const key of ['trips', 'members', 'bills', 'settlements', 'waivers'] as const) {
       if (!Array.isArray(data?.[key])) return null;
     }
-    return findBrokenRecord(data as unknown as Record<string, unknown[]>) ? null : data;
+    return findBrokenRecord(data as unknown as Record<string, unknown[]>) ? null : repairLinks(data).data;
   } catch {
     return null;
   }

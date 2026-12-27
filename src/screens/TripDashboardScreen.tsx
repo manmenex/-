@@ -21,6 +21,7 @@ import {
   selectTripWaivers,
   useTripStore,
 } from '../store/tripStore';
+import { serialize } from '../store/export';
 
 type Filter = 'all' | 'problem' | Category;
 
@@ -70,6 +71,14 @@ export function TripDashboardScreen() {
       bills.some((bill) => bill.category === category),
     ),
   ];
+
+  const shared = () => ({
+    trips: [trip],
+    members,
+    bills,
+    settlements: selectTripSettlements(state, tripId),
+    waivers: selectTripWaivers(state, tripId),
+  });
 
   return (
     <div className="min-h-dvh pb-32">
@@ -341,16 +350,14 @@ export function TripDashboardScreen() {
         title={trip.name}
         buildText={() => buildShareText(trip.name, members, outstanding)}
         // ฝังข้อมูลทั้งทริปไว้ในลิงก์เอง เพื่อนกดแล้วเห็นเลย ไม่ต้องมี server
-        buildLink={async () =>
-          shareUrl(
-            await encodeShare({
-              trips: [trip],
-              members,
-              bills,
-              settlements: selectTripSettlements(state, tripId),
-              waivers: selectTripWaivers(state, tripId),
-            }),
-          )
+        buildLink={async () => shareUrl(await encodeShare(shared()))}
+        buildFile={() =>
+          serialize({
+            ...shared(),
+            // รูปไม่ได้ไปกับไฟล์นี้ ต้องตัดที่อ้างถึงออก ปลายทางจะได้ไม่เห็นช่องรูปว่าง
+            bills: bills.map((bill) => ({ ...bill, photoIds: undefined })),
+            settlements: shared().settlements.map((entry) => ({ ...entry, slipPhotoId: undefined })),
+          })
         }
       />
     </div>
@@ -367,12 +374,14 @@ function ShareSheet({
   title,
   buildText,
   buildLink,
+  buildFile,
 }: {
   open: boolean;
   onClose: () => void;
   title: string;
   buildText: () => string;
   buildLink: () => Promise<string>;
+  buildFile: () => string;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -395,6 +404,30 @@ function ShareSheet({
     } else {
       setError('คัดลอกไม่สำเร็จ ลองใหม่อีกครั้ง');
     }
+  };
+
+  /** ลิงก์ยาวโดนแอปแชตตัดท้ายได้ ไฟล์ไม่โดน */
+  const sendFile = async () => {
+    setError(null);
+    const name = `${title.replace(/[\\/:*?"<>|]/g, ' ').trim() || 'ทริป'}.json`;
+    const file = new File([buildFile()], name, { type: 'application/json' });
+    if (navigator.canShare?.({ files: [file] })) {
+      try {
+        await navigator.share({ title, files: [file] });
+        onClose();
+        return;
+      } catch (cause) {
+        if (cause instanceof DOMException && cause.name === 'AbortError') return;
+      }
+    }
+    const url = URL.createObjectURL(file);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = name;
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    showToast('บันทึกไฟล์แล้ว แนบส่งในแชตได้เลย');
+    onClose();
   };
 
   return (
@@ -424,7 +457,7 @@ function ShareSheet({
               { title, url },
               url,
               url.length > SHARE_LENGTH_WARNING
-                ? 'คัดลอกแล้ว ลิงก์ยาว บางแอปอาจตัดท้าย'
+                ? 'คัดลอกแล้ว ลิงก์ยาว ถ้าเพื่อนเปิดไม่ได้ให้ส่งเป็นไฟล์'
                 : 'คัดลอกลิงก์แล้ว',
             );
           } catch {
@@ -438,6 +471,13 @@ function ShareSheet({
       </button>
       <p className="mt-1.5 text-2xs text-ink-soft">
         ใครมีลิงก์ก็เปิดดูได้ ในลิงก์มีชื่อทุกคน บิลทุกใบ หมายเหตุ และเลขอ้างอิง แต่ไม่มีรูป
+      </p>
+
+      <button type="button" className="btn-quiet mt-4 w-full" onClick={() => void sendFile()}>
+        ส่งเป็นไฟล์
+      </button>
+      <p className="mt-1.5 text-2xs text-ink-soft">
+        สำหรับทริปที่บิลเยอะจนลิงก์ยาว เพื่อนเปิดได้ที่ ตั้งค่า → นำไฟล์สำรองเข้า
       </p>
       {error && (
         <p role="alert" className="note-warn mt-3">

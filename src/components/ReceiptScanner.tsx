@@ -4,7 +4,7 @@ import type { Adjustment, Bill, LineItem, Member } from '../core/types';
 import { canUseCamera } from '../lib/camera';
 import { FULL_CROP, isFullCrop, type CropRect } from '../lib/crop';
 import { compressImage, suggestCrop } from '../lib/image';
-import { MIN_CONFIDENCE, withNumberRole, type NumberRole, type ParsedReceipt } from '../lib/receipt';
+import { MIN_CONFIDENCE, withNumberRole, withQuantity, type NumberRole, type ParsedReceipt } from '../lib/receipt';
 import { newId } from '../store/ids';
 import { loadPhoto, savePhoto } from '../store/photos';
 import { CameraView } from './CameraView';
@@ -392,6 +392,13 @@ export function ReceiptScanner({
                         </span>
                         <span className="tnum text-[15px] font-medium">{money(entry.lineTotal)}</span>
                       </label>
+                      {entry.quantityUnsure && (
+                        <QuantityFix
+                          name={entry.name}
+                          lineTotal={entry.lineTotal}
+                          onChange={(quantity) => setParsed(withQuantity(parsed, index, quantity))}
+                        />
+                      )}
                     </li>
                   ))}
                 </ul>
@@ -467,7 +474,7 @@ export function ReceiptScanner({
               ใส่ลงบิล{chosen.length > 0 ? ` ${chosen.length} รายการ` : ''}
             </button>
             <p className="mt-2 text-center text-2xs text-ink-soft">
-              ตัวอ่านพลาดได้ เทียบยอดสุทธิกับบิลจริงก่อนบันทึก
+              ตัวอ่านพลาดได้ เทียบจำนวนและยอดสุทธิกับบิลจริงก่อนบันทึก
             </p>
           </div>
         )}
@@ -498,6 +505,41 @@ function ScanStatus({ parsed }: { parsed: ParsedReceipt }) {
       รายการบวกกันไม่ตรงกับยอดบนบิล จึงยังไม่เลือกให้
       <span className="block text-2xs">ติ๊กเฉพาะรายการที่ตรงกับใบจริง แล้วเพิ่มที่ขาดเองได้</span>
     </p>
+  );
+}
+
+/**
+ * เลขจำนวนที่อ่านไม่เห็น ยอดรวมตรวจให้ไม่ได้เพราะราคาบรรทัดถูกอยู่แล้ว
+ * จึงต้องบอกตรงบรรทัดนั้น และให้ใส่ได้เลยโดยไม่ต้องไปแก้ทีหลัง
+ */
+function QuantityFix({
+  name,
+  lineTotal,
+  onChange,
+}: {
+  name: string;
+  lineTotal: number;
+  onChange: (quantity: number) => void;
+}) {
+  return (
+    <div className="note-warn my-2 flex flex-wrap items-center gap-2">
+      <span className="flex-1">อ่านจำนวนไม่ชัด บนบิลเขียนกี่ชิ้น</span>
+      <span className="flex gap-1.5">
+        {[1, 2, 3, 4].map((count) => (
+          <button
+            key={count}
+            type="button"
+            className="tap rounded-lg bg-paper font-semibold text-ink disabled:opacity-30"
+            aria-label={`${name} ${count} ชิ้น`}
+            // หารราคาไม่ลงตัว แปลว่าไม่ใช่จำนวนนี้
+            disabled={lineTotal % count !== 0}
+            onClick={() => onChange(count)}
+          >
+            {count}
+          </button>
+        ))}
+      </span>
+    </div>
   );
 }
 

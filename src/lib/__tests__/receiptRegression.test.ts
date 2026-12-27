@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { looksLikeSequence, parseReceipt, withNumberRole, type ReceiptLine } from '../receipt';
+import {
+  fillMissingCounts,
+  looksLikeSequence,
+  parseReceipt,
+  withNumberRole,
+  withQuantity,
+  type ReceiptLine,
+} from '../receipt';
 
 /** บั๊กที่เจอจากการยิงใบเสร็จสุ่มใส่ตัวแกะ แต่ละข้อมีเลขอ้างอิงใน docs/BUGS.md */
 
@@ -177,4 +184,110 @@ it('ใบขนาดเล็กลงครึ่งหนึ่งต้อ�
     words: line.words?.map((word) => ({ ...word, x0: word.x0 / 2, x1: word.x1 / 2 })),
   }));
   expect(parseReceipt(half).items).toEqual(parseReceipt(full).items);
+});
+
+describe('บังเอิญลงตัว ห้ามบอกว่าตรงกัน', () => {
+  it('ราคาจานสุดท้ายเท่ากับผลบวกข้างบน และใบไม่มีบรรทัดยอดรวม', () => {
+    const parsed = simple([
+      ['Fried Rice', '10.00'], ['Tom Yum', '70.00'], ['Iced Tea', '80.00'], ['Green Curry', '160.00'],
+    ]);
+    expect(parsed.reconciled).toBe(false);
+  });
+
+  it('สามจานราคาเท่ากัน ไม่ใช่ยอดรวมที่พิมพ์ซ้ำ', () => {
+    const rows: [string, string][] = [['Fried Rice', '230.00'], ['Tom Yum', '230.00'], ['Iced Tea', '230.00']];
+    expect(simple(rows).reconciled).toBe(false);
+  });
+
+  it('มีบรรทัดยอดรวมที่ใหญ่กว่ายอดที่คิดได้ แปลว่าหยุดเร็วไป', () => {
+    const parsed = simple([
+      ['Fried Rice', '30'], ['Tom Yum', '60'], ['Iced Tea', '200'], ['Green Curry', '290'],
+      ['ไก่ย่าง', '190'], ['Total', '760'],
+    ]);
+    expect(parsed.reconciled).toBe(false);
+  });
+
+  it('คำว่ารวมที่อ่านเพี้ยนนิดเดียวยังเชื่อได้', () => {
+    const rows: [string, string][] = [['ข้าวผัด', '100.00'], ['ต้มยำ', '200.00'], ['ขอดรวม', '300.00']];
+    expect(simple(rows)).toMatchObject({ reconciled: true, total: B(300) });
+  });
+});
+
+describe('ชื่อสินค้าที่หน้าตาเหมือนค่าธรรมเนียม', () => {
+  it('"ภาษีเจริญ" เป็นชื่อย่าน ไม่ใช่ภาษี', () => {
+    const parsed = simple([['น้ำเปล่า', '83.99'], ['ภาษีเจริญบะหมี่', '68.82'], ['Grand Total', '152.81']]);
+    expect(parsed.items).toHaveLength(2);
+    expect(parsed.vat).toBeUndefined();
+    expect(parsed.reconciled).toBe(true);
+  });
+
+  it('คำไทยที่มีช่องว่างแทรกกลางคำ ยังเป็นค่าบริการ ไม่ใช่อาหาร', () => {
+    const parsed = simple([
+      ['Fried Rice', '100.00'], ['Tom Yum', '200.00'], ['ค่าบริกา ร 10%', '30.00'], ['ยอ ดสุทธิ', '330.00'],
+    ]);
+    expect(parsed.items).toHaveLength(2);
+    expect(parsed).toMatchObject({ reconciled: true, serviceCharge: B(30), total: B(330) });
+  });
+
+  it('ยืนยันไม่ได้ว่าเป็นค่าบริการ ต้องให้คนดูเอง', () => {
+    for (const [name, price, total] of [['Service Dog Biscuit', '66.23', '166.50'], ['Tax', '96.57', '196.84']]) {
+      expect(simple([['ไก่ย่าง', '100.27'], [name, price], ['Grand Total', total]]).reconciled).toBe(false);
+    }
+  });
+
+  it('ค่าบริการจริงที่อ่านชื่อเพี้ยน แต่เป็นเปอร์เซ็นต์ลงตัว ยังผ่าน', () => {
+    const parsed = simple([
+      ['Fried Rice', '100.00'], ['Tom Yum', '200.00'], ['Service Chorgee', '30.00'], ['Total', '330.00'],
+    ]);
+    expect(parsed).toMatchObject({ reconciled: true, serviceCharge: B(30) });
+  });
+});
+
+describe('จำนวนที่อ่านไม่เห็น', () => {
+  const rows = (counts: (string | null)[]) =>
+    sheet([
+      [['สินค้า', 200], ['Qty', 600], ['ราคารวม', 1000]],
+      ...counts.map((count, index): [string, number][] => [
+        [`Dish ${'ABCDE'[index]}`, 300],
+        ...(count ? [[count, 600] as [string, number]] : []),
+        ['180.00', 1000],
+      ]),
+      [['Total', 200], [`${180 * counts.length}.00`, 1000]],
+    ]).map((line) => ({ ...line, height: 24 }));
+
+  it('บอกตรงบรรทัดที่ไม่เห็นเลข บรรทัดอื่นไม่ต้องเตือน', () => {
+    const parsed = parseReceipt(rows(['2', '1', null, '3', '1']));
+    expect(parsed.reconciled).toBe(true);
+    expect(parsed.items.map((item) => Boolean(item.quantityUnsure))).toEqual([false, false, true, false, false]);
+  });
+
+  it('ผู้ใช้บอกจำนวนแล้วยอดบรรทัดเท่าเดิมและเลิกเตือน', () => {
+    const fixed = withQuantity(parseReceipt(rows(['2', '1', null, '3', '1'])), 2, 2).items[2];
+    expect(fixed).toMatchObject({ quantity: 2, unitPrice: B(90), lineTotal: B(180) });
+    expect(fixed.quantityUnsure).toBeUndefined();
+  });
+
+  it('เติมจากการอ่านรอบสอง โดยไม่แตะราคา', () => {
+    const merged = fillMissingCounts(rows(['2', '1', null, '3', '1']), rows(['2', '1', '4', '3', '1']));
+    const parsed = parseReceipt(merged);
+    expect(parsed.items[2]).toMatchObject({ quantity: 4, lineTotal: B(180) });
+    expect(parsed.items.some((item) => item.quantityUnsure)).toBe(false);
+  });
+
+  it('หัวตารางไทยที่โดนซอยเป็นตัวๆ ก็ยังรู้ว่าคอลัมน์ไหนคือจำนวน', () => {
+    // จากใบจำลองที่มืด: อ่านเลขจำนวนได้แค่ 3 จาก 5 บรรทัด ต้องพึ่งหัวตาราง
+    const letters = (text: string, from: number) =>
+      [...text].map((letter, index): [string, number] => [letter, from + index * 12]);
+    const lines = rows(['2', '1', null, null, '3']);
+    lines[0] = { ...sheet([[...letters('รายการ', 200), ...letters('จํานวน', 560), ...letters('รวม', 976)]])[0], height: 24 };
+    const parsed = parseReceipt(lines);
+    expect(parsed.numberColumn?.role).toBe('quantity');
+    expect(parsed.items.map((item) => item.quantity)).toEqual([2, 1, 1, 1, 3]);
+    expect(parsed.items.map((item) => Boolean(item.quantityUnsure))).toEqual([false, false, true, true, false]);
+  });
+
+  it('ไม่มีหัวตารางและเห็นเลขแค่ครึ่งใบ เตือนทุกบรรทัดแทนที่จะเดาว่า 1', () => {
+    const parsed = parseReceipt(rows(['2', '1', null, null, '3']).slice(1));
+    expect(parsed.items.every((item) => item.quantityUnsure)).toBe(true);
+  });
 });

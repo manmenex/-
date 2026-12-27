@@ -13,6 +13,12 @@
     <meta name="apple-mobile-web-app-title" content="หารบิล" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <script>
+      // ทาสีธีมก่อนโค้ดแอปโหลด ไม่งั้นเปิดธีมดำแล้วจอจะขาววาบ (ดู lib/theme.ts)
+      try {
+        document.documentElement.style.cssText = localStorage.getItem('theme-css') || '';
+      } catch (error) {}
+    </script>
     <title>หารบิลทริป</title>
   </head>
   <body>

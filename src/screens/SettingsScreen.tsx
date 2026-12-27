@@ -4,11 +4,14 @@ import { AppBar } from '../components/AppBar';
 import { Avatar } from '../components/Avatar';
 import { Icon } from '../components/Icon';
 import { Sheet } from '../components/Sheet';
+import { ThemeSheet } from '../components/ThemeSheet';
 import { showToast } from '../components/Toast';
 import { noAutofill } from '../components/Inputs';
 import { currencyOf } from '../core/currency';
+import { THEME_NAMES, readTheme } from '../lib/theme';
 import { leaveLayers } from '../lib/backStack';
 import { BUILD_INFO, applyUpdate, checkForUpdate, forceReload, onUpdateReady } from '../lib/appUpdate';
+import { UNKNOWN_MEMBER } from '../store/export';
 import { photosInUse, selectTripMembers, useTripStore } from '../store/tripStore';
 
 export function SettingsScreen() {
@@ -31,6 +34,7 @@ export function SettingsScreen() {
   const [updateState, setUpdateState] = useState<'idle' | 'checking' | 'latest' | 'failed'>('idle');
   const [updateReady, setUpdateReady] = useState(false);
   const [stuck, setStuck] = useState(false);
+  const [theming, setTheming] = useState(false);
 
   useEffect(() => onUpdateReady(setUpdateReady), []);
 
@@ -67,7 +71,12 @@ export function SettingsScreen() {
       const result = await useTripStore.getState().importJSON(text, mode);
       setMessage(
         result.ok
-          ? { tone: 'ok', text: 'นำข้อมูลเข้าเรียบร้อย' }
+          ? result.unknownMembers
+            ? {
+                tone: 'error',
+                text: `นำเข้าแล้ว แต่ในไฟล์มี ${result.unknownMembers} คนที่ไม่มีชื่อ ใส่เป็น "${UNKNOWN_MEMBER}" ไว้ให้ แก้ชื่อได้ในตั้งค่าของทริป`,
+              }
+            : { tone: 'ok', text: 'นำข้อมูลเข้าเรียบร้อย' }
           : { tone: 'error', text: result.error ?? 'นำข้อมูลเข้าไม่สำเร็จ' },
       );
     } catch {
@@ -159,6 +168,20 @@ export function SettingsScreen() {
           </p>
         </section>
       )}
+
+      <section className="card mx-4 mt-3 p-4">
+        <button
+          type="button"
+          className="flex min-h-touch w-full items-center gap-3 text-left"
+          onClick={() => setTheming(true)}
+        >
+          <Icon name="palette" size={22} className="text-accent" />
+          <span className="flex-1 text-[15px]">ธีม</span>
+          <span className="text-[13px] text-ink-soft">{THEME_NAMES[readTheme().id]}</span>
+          <Icon name="next" size={18} className="text-ink-soft" />
+        </button>
+      </section>
+      <ThemeSheet open={theming} onClose={() => setTheming(false)} />
 
       <section className="card mx-4 mt-3 p-4">
         <p className="label">ข้อมูลทั้งหมด</p>

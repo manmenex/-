@@ -1,6 +1,7 @@
 import { parseBaht } from '../core/money';
 import {
   MIN_CONFIDENCE,
+  fillMissingCounts,
   fillMissingLines,
   parseReceipt,
   type ParsedReceipt,
@@ -254,8 +255,12 @@ async function receiptFrom(image: Blob, crop?: CropRect): Promise<ParsedReceipt>
   for (const [style, mode] of attempts) {
     const lines = await read(style, mode);
     if (consider(lines)) {
-      if (mode === '11' || !totalOnly(best!)) return best!;
-      return doubleCheck(best!, fillMissingLines(lines, await read(style, '11')));
+      const done = best!;
+      const unclear = done.items.some((item) => item.quantityUnsure);
+      if (mode === '11' || !(unclear || totalOnly(done))) return done;
+      const again = await read(style, '11');
+      const sure = totalOnly(done) ? doubleCheck(done, fillMissingLines(lines, again)) : done;
+      return unclear ? recount(sure, fillMissingCounts(lines, again)) : sure;
     }
     if (mode === '11') {
       if (consider(fillMissingLines(main, lines))) return best!;
@@ -282,6 +287,15 @@ function doubleCheck(first: ParsedReceipt, lines: ReceiptLine[]): ParsedReceipt 
   const second = parseReceipt(lines);
   if (second.total === first.total) return first;
   return second.reconciled ? second : { ...first, reconciled: false };
+}
+
+/** รับเลขจำนวนที่เพิ่งมองเห็น เฉพาะเมื่อรายการกับยอดยังเป็นชุดเดิมทุกบรรทัด */
+function recount(first: ParsedReceipt, lines: ReceiptLine[]): ParsedReceipt {
+  const next = parseReceipt(lines);
+  const amounts = (parsed: ParsedReceipt) => parsed.items.map((item) => item.lineTotal).join();
+  const unsure = (parsed: ParsedReceipt) => parsed.items.filter((item) => item.quantityUnsure).length;
+  if (amounts(next) !== amounts(first) || unsure(next) >= unsure(first)) return first;
+  return { ...first, items: next.items, numberColumn: next.numberColumn };
 }
 
 /** ความมั่นใจต่ำกว่านี้หลังลองสองแบบ คือแทบไม่เห็นตัวหนังสือ */

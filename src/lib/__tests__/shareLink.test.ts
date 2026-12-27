@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { SHARE_VERSION, compactIds, decodeShare, encodeShare, shareUrl } from '../shareLink';
+import { SHARE_VERSION, adoptIds, checkLink, compactIds, decodeShare, encodeShare, shareUrl } from '../shareLink';
 import type { AppData } from '../../store/export';
 import { computeOutstanding } from '../../core/settle';
 import { sumMoney } from '../../core/money';
@@ -127,8 +127,11 @@ describe('encodeShare / decodeShare', () => {
 
   it('บีบอัดแล้วสั้นกว่า JSON ดิบชัดเจน', async () => {
     const token = await encodeShare(sample());
-    expect(token.length).toBeLessThan(JSON.stringify(sample()).length / 2);
-    expect(token).toMatch(/^[A-Za-z0-9_-]+$/); // ใส่ใน URL ได้โดยไม่ต้อง escape
+    // หัวตรวจลิงก์ยาวคงที่ ไม่โตตามทริป จึงเทียบเฉพาะเนื้อหา
+    const payload = token.slice(token.lastIndexOf('.') + 1);
+    expect(token.length - payload.length).toBeLessThan(25);
+    expect(payload.length).toBeLessThan(JSON.stringify(sample()).length / 2);
+    expect(token).toMatch(/^[A-Za-z0-9_.-]+$/); // ใส่ใน URL ได้โดยไม่ต้อง escape
   });
 
   it('ทริปใหญ่ก็ยังอยู่ในความยาวที่ส่งในแชตได้', async () => {
@@ -183,5 +186,42 @@ describe('ลิงก์แชร์ไม่พารูปไปด้วย'
     withPhotos.bills[0].photoIds = ['ph-1', 'ph-2', 'ph-3'];
 
     expect((await encodeShare(withPhotos)).length).toBe((await encodeShare(plain)).length);
+  });
+});
+
+describe('ลิงก์ที่เสียระหว่างส่ง', () => {
+  it('ลิงก์ครบเปิดได้ แม้แอปแชตแถมจุดหรือวงเล็บต่อท้าย', async () => {
+    const token = await encodeShare(sample());
+    expect(checkLink(token)).toBe('ok');
+    for (const tail of ['.', ')', '…']) {
+      expect(checkLink(token + tail)).toBe('ok');
+      const data = await decodeShare(token + tail);
+      expect(data?.trips[0].name).toBe('ทริป Square Enix');
+      // เก็บจากลิงก์เดียวกันต้องได้ทริปเดิม ไม่งอกเป็นสองทริป
+      expect(adoptIds(data!, token + tail)).toEqual(adoptIds((await decodeShare(token))!, token));
+    }
+  });
+
+  it('ถูกตัดตรงไหนก็บอกว่ามาไม่ครบ', async () => {
+    const token = await encodeShare(sample());
+    for (let length = 2; length < token.length; length += 1) {
+      expect(checkLink(token.slice(0, length))).toBe('truncated');
+    }
+    expect(await decodeShare(token.slice(0, -1))).toBeNull();
+  });
+
+  it('ตัวอักษรเพี้ยนตัวเดียวก็จับได้ ไม่ว่าตรงไหนของเนื้อหา', async () => {
+    const token = await encodeShare(sample());
+    const start = token.lastIndexOf('.') + 1;
+    for (let at = start; at < token.length; at += 1) {
+      const wrong = token[at] === 'A' ? 'B' : 'A';
+      expect(checkLink(token.slice(0, at) + wrong + token.slice(at + 1))).toBe('damaged');
+    }
+  });
+
+  it('ลิงก์แบบเก่าที่ส่งกันไปแล้วยังเปิดได้', async () => {
+    const token = await encodeShare(sample());
+    const old = token.slice(token.lastIndexOf('.') + 1);
+    expect((await decodeShare(old))?.trips[0].name).toBe('ทริป Square Enix');
   });
 });

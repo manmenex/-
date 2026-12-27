@@ -111,7 +111,10 @@
 
   .card {
     @apply rounded-2xl bg-paper;
-    box-shadow: 0 1px 2px rgb(16 32 26 / 0.05);
+    /* ธีมขาวล้วนกับดำล้วน การ์ดสีเกือบเท่าพื้น ต้องมีเส้นขอบบอกเขต */
+    box-shadow:
+      0 0 0 1px rgb(var(--rule) / var(--card-edge, 0)),
+      0 1px 2px rgb(16 32 26 / 0.05);
   }
 
   .label {

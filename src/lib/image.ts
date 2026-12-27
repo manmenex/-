@@ -1,4 +1,5 @@
 import { sauvola, toGray, toRgba } from './binarize';
+import { rescueDark } from './denoise';
 import { findTilt, flattenLight, needsEnhance, readLight } from './enhance';
 import { detectPaper, searchSize, worthCropping } from './paperEdge';
 import type { CropRect } from './crop';
@@ -233,10 +234,19 @@ export async function compressImage(file: Blob, max = MAX_EDGE): Promise<Process
   const canvas = document.createElement('canvas');
   canvas.width = size.width;
   canvas.height = size.height;
-  const context = canvas.getContext('2d');
+  const context = canvas.getContext('2d', { willReadFrequently: true });
   if (!context) throw new Error('เครื่องนี้วาดรูปลง canvas ไม่ได้');
+  context.imageSmoothingQuality = 'high';
   context.drawImage(source, 0, 0, size.width, size.height);
   if ('close' in source && typeof source.close === 'function') source.close();
+
+  // รูปมืดต้องกู้ตรงนี้ บีบอัดไปแล้วรายละเอียดในส่วนมืดหายถาวร
+  const pixels = context.getImageData(0, 0, size.width, size.height);
+  const rescued = await rescueDark(pixels.data, size.width, size.height);
+  if (rescued) {
+    pixels.data.set(toRgba(rescued));
+    context.putImageData(pixels, 0, 0);
+  }
 
   let blob: Blob | null = null;
   for (const quality of QUALITY_STEPS) {

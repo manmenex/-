@@ -9,7 +9,7 @@ import { formatBaht } from '../core/money';
 import { computeOutstanding, type Outstanding } from '../core/settle';
 import type { Bill } from '../core/types';
 import { CATEGORY_LABEL, formatDate } from '../lib/format';
-import { adoptIds, decodeShare } from '../lib/shareLink';
+import { adoptIds, checkLink, decodeShare } from '../lib/shareLink';
 import type { AppData } from '../store/export';
 import { useTripStore } from '../store/tripStore';
 
@@ -17,6 +17,21 @@ type State =
   | { status: 'loading' }
   | { status: 'error' }
   | { status: 'ready'; data: AppData; outstanding: Outstanding };
+
+const BAD_LINK = {
+  truncated: {
+    title: 'ลิงก์มาไม่ครบ',
+    hint: 'ท้ายลิงก์ถูกตัดระหว่างส่ง ให้เพื่อนเปิดหน้าแชร์ แล้วเลือก "ส่งเป็นไฟล์" แทน',
+  },
+  damaged: {
+    title: 'ลิงก์เพี้ยนระหว่างส่ง',
+    hint: 'ข้อมูลในลิงก์ไม่ตรงกับตอนที่สร้าง จึงไม่เปิดให้ ขอลิงก์ใหม่หรือให้เพื่อนส่งเป็นไฟล์',
+  },
+  ok: {
+    title: 'ลิงก์นี้อ่านไม่ออก',
+    hint: 'ลิงก์อาจถูกตัด หรือสร้างจากแอปรุ่นอื่น ลองอัปเดตแอป แล้วขอลิงก์ใหม่จากเพื่อน',
+  },
+};
 
 /**
  * หน้าดูสรุปทริปที่เพื่อนแชร์มา — อ่านอย่างเดียว
@@ -69,10 +84,8 @@ export function SharedTripScreen() {
       <div className="min-h-dvh">
         <AppBar title="เปิดลิงก์ไม่ได้" back="/" />
         <div className="px-5 py-16 text-center">
-          <p className="text-[17px] font-medium">ลิงก์นี้อ่านไม่ออก</p>
-          <p className="mt-1 text-sm text-ink-soft">
-            อาจถูกแอปแชตตัดให้สั้นลงตอนส่ง ลองให้เพื่อนส่งลิงก์มาใหม่แบบไม่ตัดท้าย
-          </p>
+          <p className="text-[17px] font-medium">{BAD_LINK[checkLink(token)].title}</p>
+          <p className="mt-1 text-sm text-ink-soft">{BAD_LINK[checkLink(token)].hint}</p>
           <Link to="/" className="btn-primary mt-6 inline-flex w-full">
             ไปหน้าทริปของฉัน
           </Link>
