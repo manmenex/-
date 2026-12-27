@@ -71,9 +71,13 @@ export const MoneyInput = forwardRef<
         lastEmitted.current = parsed;
         onChange(parsed);
       }}
+      // มียอดเติมไว้ให้แล้ว พิมพ์ใหม่ต้องแทนที่ ไม่ใช่ต่อท้ายจนกลายเป็น 2,323.751000
+      onFocus={(event) => event.currentTarget.select()}
       onBlur={() => {
         const parsed = text.trim() === '' ? null : parseMoney(text, currency);
         if (parsed !== null) setText(formatMoney(parsed, currency));
+        // แค่แตะแล้วเดินผ่าน ไม่ใช่การแก้ค่า ห้ามแจ้งว่าเปลี่ยน
+        if (parsed === lastEmitted.current) return;
         lastEmitted.current = parsed;
         onChange(parsed);
       }}
@@ -99,7 +103,7 @@ export function TextField({
 }) {
   return (
     <label className="block">
-      <span className="text-2xs uppercase tracking-wide text-ink-soft">{label}</span>
+      <span className="label mb-1 block">{label}</span>
       <input
         type={type}
         className="field"
@@ -173,12 +177,57 @@ export const QuantityInput = forwardRef<
         const parsed = Number(text);
         const final = text === '' || parsed < 1 ? 1 : parsed;
         setText(String(final));
+        if (final === lastEmitted.current) return;
         lastEmitted.current = final;
         onChange(final);
       }}
     />
   );
 });
+
+/**
+ * ช่องกรอกเปอร์เซ็นต์
+ *
+ * เก็บข้อความดิบไว้ระหว่างพิมพ์ ของเดิมแปลงเป็นตัวเลขทุกตัวอักษร
+ * พิมพ์ "7." จะเด้งกลับเป็น "7" ทันที จึงใส่ 7.5% ไม่ได้เลย
+ */
+export function PercentInput({
+  value,
+  onChange,
+  ariaLabel,
+}: {
+  value: number;
+  onChange: (value: number) => void;
+  ariaLabel: string;
+}) {
+  const [text, setText] = useState(value ? String(value) : '');
+  const lastEmitted = useRef(value);
+
+  useEffect(() => {
+    if (value === lastEmitted.current) return;
+    setText(value ? String(value) : '');
+    lastEmitted.current = value;
+  }, [value]);
+
+  return (
+    <input
+      className="field tnum text-right"
+      inputMode="decimal"
+      aria-label={ariaLabel}
+      value={text}
+      placeholder="0"
+      {...noAutofill}
+      onFocus={(event) => event.currentTarget.select()}
+      onChange={(event) => {
+        const next = event.target.value.replace(',', '.').replace(/[^\d.]/g, '').slice(0, 6);
+        if (!/^\d*\.?\d*$/.test(next)) return;
+        setText(next);
+        lastEmitted.current = Number(next) || 0;
+        onChange(lastEmitted.current);
+      }}
+    />
+  );
+}
 
 export function Stepper({
   value,
@@ -193,7 +242,7 @@ export function Stepper({
     <span className="inline-flex items-center gap-1">
       <button
         type="button"
-        className="tap flex h-9 w-9 items-center justify-center border border-rule text-lg leading-none"
+        className="tap flex items-center justify-center rounded-full bg-paper-sunk text-lg leading-none active:bg-rule"
         onClick={() => onChange(Math.max(0, value - 1))}
         aria-label="ลดจำนวน"
       >
@@ -202,7 +251,7 @@ export function Stepper({
       <span className="tnum w-6 text-center text-[15px]">{value}</span>
       <button
         type="button"
-        className="tap flex h-9 w-9 items-center justify-center border border-rule text-lg leading-none"
+        className="tap flex items-center justify-center rounded-full bg-paper-sunk text-lg leading-none active:bg-rule"
         onClick={() => onChange(max === undefined ? value + 1 : Math.min(max, value + 1))}
         aria-label="เพิ่มจำนวน"
       >

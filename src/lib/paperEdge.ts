@@ -44,9 +44,10 @@ export function detectPaper(
 ): CropRect | null {
   if (width <= 0 || height <= 0) return null;
 
-  const mask = paperMask(rgba, width, height);
-  const region = largestRegion(mask, width, height);
-  if (!region) return null;
+  const light = readPixels(rgba, width, height);
+  const found = largestRegion(paperMask(light), width, height);
+  if (!found) return null;
+  const region = growIntoShade(found, light, width, height);
 
   const area = region.count / (width * height);
   if (area < MIN_AREA || area > MAX_AREA) return null;
@@ -59,8 +60,14 @@ export function detectPaper(
   };
 }
 
-/** จุดไหนน่าจะเป็นกระดาษ: สว่างพอ และสีกลางพอ */
-function paperMask(rgba: Uint8ClampedArray, width: number, height: number): Uint8Array {
+interface Pixels {
+  luma: Float32Array;
+  neutral: Uint8Array;
+  /** สว่างกว่านี้จึงมั่นใจว่าเป็นกระดาษ */
+  cutoff: number;
+}
+
+function readPixels(rgba: Uint8ClampedArray, width: number, height: number): Pixels {
   const count = width * height;
   const luma = new Float32Array(count);
   const neutral = new Uint8Array(count);
@@ -76,10 +83,13 @@ function paperMask(rgba: Uint8ClampedArray, width: number, height: number): Uint
   }
 
   // เทียบกับจุดที่สว่างเกือบสุด ไม่ใช่สว่างสุด กันจุดสะท้อนแสงจุดเดียวดึงเกณฑ์
-  const cutoff = percentile(luma, 0.95) * BRIGHT_RATIO;
+  return { luma, neutral, cutoff: percentile(luma, 0.95) * BRIGHT_RATIO };
+}
 
-  const mask = new Uint8Array(count);
-  for (let index = 0; index < count; index += 1) {
+/** จุดไหนเป็นกระดาษแน่ๆ: สว่างพอ และสีกลางพอ */
+function paperMask({ luma, neutral, cutoff }: Pixels): Uint8Array {
+  const mask = new Uint8Array(luma.length);
+  for (let index = 0; index < mask.length; index += 1) {
     mask[index] = neutral[index] === 1 && luma[index] > cutoff ? 1 : 0;
   }
   return mask;
@@ -90,8 +100,59 @@ function percentile(values: Float32Array, ratio: number): number {
   return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * ratio))];
 }
 
+const EMPTY = new Int32Array(0);
+
+/** จุดข้างกันมืดลงเกินนี้คือขอบกระดาษ ไม่ใช่แสงที่ค่อยๆ ลดลง */
+const EDGE_DROP = 0.82;
+/** มืดกว่านี้เทียบกับเกณฑ์กระดาษ ไม่ขยายต่อแล้ว */
+const SHADE_FLOOR = 0.4;
+
+/**
+ * ขยายผืนกระดาษเข้าไปในฝั่งที่เงาพาด
+ *
+ * ใช้เกณฑ์ความสว่างเดียวทั้งรูป ใบที่แสงเข้าข้างเดียวจะโดนตัดฝั่งมืดทิ้ง
+ * ฝั่งนั้นมักเป็นคอลัมน์ราคา 150.00 จึงเหลือ 15 ซึ่งอันตรายกว่าอ่านไม่ออก
+ * แสงบนกระดาษค่อยๆ ลด แต่ขอบกระดาษกับโต๊ะตกทันที แยกสองอย่างนี้ออกจากกันได้
+ */
+function growIntoShade(found: Region, light: Pixels, width: number, height: number): Region {
+  const { luma, neutral, cutoff } = light;
+  const floor = cutoff * SHADE_FLOOR;
+  const level = new Float32Array(luma.length);
+  const queue = new Int32Array(luma.length);
+  let tail = 0;
+  for (const index of found.members) {
+    level[index] = luma[index];
+    queue[tail++] = index;
+  }
+  const region = { ...found };
+
+  for (let head = 0; head < tail; head += 1) {
+    const from = queue[head];
+    const x = from % width;
+    const y = (from - x) / width;
+    if (x < region.left) region.left = x;
+    if (x > region.right) region.right = x;
+    if (y < region.top) region.top = y;
+    if (y > region.bottom) region.bottom = y;
+
+    const step = (next: number) => {
+      if (level[next] > 0 || neutral[next] === 0 || luma[next] <= floor) return;
+      if (luma[next] < level[from] * EDGE_DROP) return;
+      // จำค่าเฉลี่ยไล่มา ไม่ใช่จุดล่าสุดจุดเดียว จุดรบกวนจะได้ไม่พาไหลออกนอกกระดาษ
+      level[next] = level[from] * 0.6 + luma[next] * 0.4;
+      queue[tail++] = next;
+    };
+    if (x > 0) step(from - 1);
+    if (x < width - 1) step(from + 1);
+    if (y > 0) step(from - width);
+    if (y < height - 1) step(from + width);
+  }
+  return { ...region, count: tail };
+}
+
 interface Region {
   count: number;
+  members: Int32Array;
   left: number;
   top: number;
   right: number;
@@ -119,6 +180,7 @@ function largestRegion(mask: Uint8Array, width: number, height: number): Region 
 
     const region: Region = {
       count: 0,
+      members: EMPTY,
       left: width,
       top: height,
       right: 0,
@@ -141,7 +203,7 @@ function largestRegion(mask: Uint8Array, width: number, height: number): Region 
       if (y < height - 1) push(index + width);
     }
 
-    if (!best || region.count > best.count) best = region;
+    if (!best || region.count > best.count) best = { ...region, members: queue.slice(0, tail) };
 
     function push(next: number) {
       if (mask[next] === 1 && seen[next] === 0) {

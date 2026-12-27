@@ -3,11 +3,20 @@ import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-route
 import { Amount } from '../components/Amount';
 import { AppBar } from '../components/AppBar';
 import { Avatar } from '../components/Avatar';
-import { MoneyInput, QuantityInput, Stepper, TextField, noAutofill } from '../components/Inputs';
+import { Icon } from '../components/Icon';
+import {
+  MoneyInput,
+  PercentInput,
+  QuantityInput,
+  Stepper,
+  TextField,
+  noAutofill,
+} from '../components/Inputs';
 import { PhotoAttach } from '../components/PhotoAttach';
 import { ReceiptScanner } from '../components/ReceiptScanner';
 import { ScanAmount } from '../components/ScanAmount';
 import { Sheet } from '../components/Sheet';
+import { showToast } from '../components/Toast';
 import { WheelOfFate } from '../components/WheelOfFate';
 import { sumMoney, sumShares } from '../core/money';
 import {
@@ -23,7 +32,9 @@ import { lineTotalOf, splitAssignedItems } from '../core/splitItems';
 import { computeOutstanding } from '../core/settle';
 import { validateBill } from '../core/validate';
 import type { Adjustment, Bill, Category, LineItem, Member, Money, Split, Trip } from '../core/types';
-import { CATEGORIES, CATEGORY_LABEL } from '../lib/format';
+import { leaveLayers, useBackClose } from '../lib/backStack';
+import { withCurrency } from '../lib/billCurrency';
+import { CATEGORIES, CATEGORY_LABEL, formatDate } from '../lib/format';
 import { splitLineTotal } from '../lib/itemEntry';
 import { payersAfterTreat } from '../lib/treat';
 import { lookupRate, loadRateTable, type RateTable } from '../lib/rates';
@@ -36,14 +47,17 @@ import {
   useTripStore,
 } from '../store/tripStore';
 
-const STEP_TITLES = [
-  'หัวบิล',
-  'รายการ',
-  'ใครกินอะไร',
-  'ค่าธรรมเนียม',
-  'ใครจ่าย · เลี้ยง',
-  'ตรวจสอบ',
-];
+const STEPS = ['รายการ', 'หารกัน', 'ตรวจยอด'];
+const LAST_STEP = STEPS.length;
+
+/** ร่างที่ค้างจากเวอร์ชัน 6 ขั้น ต้องเปิดต่อได้ ไม่ใช่เด้งไปหน้าที่ไม่มีแล้ว */
+const stepFromDraft = (step: number | undefined): number =>
+  Math.min(LAST_STEP, Math.max(1, Math.trunc(step ?? 1) || 1));
+
+/** ไม่ได้ใส่ชื่อร้านก็บันทึกได้ ใช้ชื่อรายการแรกแทน จะได้ไม่ต้องหยุดคิดชื่อหน้าร้าน */
+const fallbackTitle = (bill: Bill): string => bill.items[0]?.name ?? 'บิลไม่มีชื่อ';
+const withTitle = (bill: Bill): Bill =>
+  bill.title.trim() ? { ...bill, title: bill.title.trim() } : { ...bill, title: fallbackTitle(bill) };
 
 const emptyAdjustment = (): Adjustment => ({ mode: 'none', value: 0, included: false });
 
@@ -67,43 +81,91 @@ function blankBill(tripId: string, trip?: Trip): Bill {
   };
 }
 
+/**
+ * แยกตัวเปลือกออกมาเพื่อใส่ key
+ * หน้าบิลใหม่กับหน้าแก้บิลใช้คอมโพเนนต์เดียวกัน ถ้าไม่มี key ตอนสลับไปมา
+ * ค่าที่กรอกค้างของบิลหนึ่งจะไปโผล่ (และถูกบันทึกทับ) ในอีกบิล
+ */
 export function BillEditorScreen() {
   const { tripId = '', billId } = useParams();
-  const navigate = useNavigate();
-  // มาจากกงล้อแห่งโชคชะตา: เปิดบิลใหม่โดยตั้งคนเลี้ยงไว้ให้แล้ว
-  const presetTreat = (useLocation().state as { treatedBy?: string } | null)?.treatedBy;
-  const state = useTripStore();
-  const trip = state.trips[tripId];
-  const members = useMemo(() => selectTripMembers(state, tripId), [state, tripId]);
-
+  const trip = useTripStore((state) => state.trips[tripId]);
+  const missing = useTripStore((state) => Boolean(billId) && !state.bills[billId!]);
   const draftKey = `${tripId}:${billId ?? 'new'}`;
+  if (!trip) return <Navigate to="/" replace />;
+  if (missing) return <Navigate to={`/trip/${tripId}`} replace />;
+  return <Editor key={draftKey} trip={trip} billId={billId} draftKey={draftKey} />;
+}
+
+function Editor({ trip, billId, draftKey }: { trip: Trip; billId?: string; draftKey: string }) {
+  const tripId = trip.id;
+  const navigate = useNavigate();
+  const location = useLocation();
+  // มาจากกงล้อแห่งโชคชะตา: เปิดบิลใหม่โดยตั้งคนเลี้ยงไว้ให้แล้ว
+  const presetTreat = (location.state as { treatedBy?: string } | null)?.treatedBy;
+  const state = useTripStore();
+  const members = useMemo(() => selectTripMembers(state, tripId), [state, tripId]);
   const existing = billId ? state.bills[billId] : undefined;
 
-  const [bill, setBill] = useState<Bill>(() => {
+  const [initial] = useState(() => {
     const draft = useTripStore.getState().drafts[draftKey];
     const base = draft
       ? draft.bill
       : existing
         ? structuredClone(existing)
-        : blankBill(tripId, state.trips[tripId]);
-    return presetTreat ? { ...base, treatedBy: presetTreat } : base;
+        : blankBill(tripId, trip);
+    // รีเฟรชหน้าแล้วค่านี้ยังอยู่ใน history ห้ามใส่ทับคนเลี้ยงที่ผู้ใช้แก้ไปแล้ว
+    const bill = presetTreat && !draft ? { ...base, treatedBy: presetTreat } : base;
+    if (bill.acceptedDifference && bill.acceptedAmount === undefined) {
+      // บิลเก่าจดไว้แค่ว่ายอมรับ ไม่ได้จดว่าเท่าไร ยึดส่วนต่างตอนนี้เป็นตัวที่ยอมรับ
+      const { difference } = validateBill(bill, members).computation.audit;
+      return { draft, bill: { ...bill, acceptedAmount: difference } };
+    }
+    return { draft, bill };
   });
-  const [step, setStep] = useState(() => useTripStore.getState().drafts[draftKey]?.step ?? 1);
-  const [restored] = useState(() => Boolean(useTripStore.getState().drafts[draftKey]));
-  const [totalTouched, setTotalTouched] = useState(() => Boolean(existing));
-  const [acceptDifference, setAcceptDifference] = useState(() => Boolean(existing?.acceptedDifference));
+  const { draft } = initial;
+  const [bill, setBill] = useState<Bill>(initial.bill);
+  const [step, setStep] = useState(() => stepFromDraft(draft?.step));
+  /**
+   * บิลเดิมที่ยอดตรงกับรายการอยู่แล้ว ให้ยอดวิ่งตามรายการต่อไป
+   * ไม่งั้นแก้บิลเพิ่มเบียร์ขวดเดียว ยอดค้างที่เดิม แล้วขึ้นว่าไม่ตรงโดยไม่รู้ว่าทำไม
+   */
+  const [totalTouched, setTotalTouched] = useState(() => {
+    if (draft?.totalTouched !== undefined) return draft.totalTouched;
+    if (!existing) return false;
+    return validateBill(existing, members).computation.audit.computedTotal !== existing.statedTotal;
+  });
   const [changeReview, setChangeReview] = useState<MemberChange[] | null>(null);
-  const [multiPayer, setMultiPayer] = useState(() => (existing?.payers.length ?? 0) > 1);
-
-  // เก็บ draft ไว้ตลอด ปิดแอปกลางคันแล้วกลับมาต้องอยู่ครบ
-  useEffect(() => {
-    useTripStore.getState().saveDraft({ key: draftKey, tripId, billId, step, bill, updatedAt: '' });
-  }, [bill, step, draftKey, tripId, billId]);
-
-  const validation = useMemo(
-    () => validateBill(bill, members, { acceptDifference }),
-    [bill, members, acceptDifference],
+  const [discarding, setDiscarding] = useState(false);
+  const [multiPayer, setMultiPayer] = useState(
+    () => draft?.multiPayer ?? initial.bill.payers.length > 1,
   );
+  /** รายการที่พิมพ์ค้างไว้แต่ยังไม่ได้กดเพิ่ม */
+  const [pending, setPending] = useState<PendingItem>(() => draft?.pending ?? NO_PENDING);
+
+  /**
+   * เก็บร่างเฉพาะเมื่อมีการแก้จริง
+   * ของเดิมเก็บตั้งแต่เปิดหน้า แค่แวะเข้ามาดูแล้วออกก็กลายเป็น "มีร่างค้าง"
+   */
+  const saved = useRef(JSON.stringify(initial.bill));
+  const finished = useRef(false);
+  useEffect(() => {
+    if (finished.current) return;
+    const typing = pending.name !== '' || pending.price !== null;
+    if (!draft && step === 1 && !typing && JSON.stringify(bill) === saved.current) return;
+    useTripStore.getState().saveDraft({
+      key: draftKey,
+      tripId,
+      billId,
+      step,
+      bill,
+      totalTouched,
+      multiPayer,
+      pending: typing ? pending : undefined,
+      updatedAt: '',
+    });
+  }, [bill, step, totalTouched, multiPayer, pending, draft, draftKey, tripId, billId]);
+
+  const validation = useMemo(() => validateBill(withTitle(bill), members), [bill, members]);
 
   // ยอดบนบิลตามค่าที่คำนวณได้ จนกว่าผู้ใช้จะแก้เอง
   const computedTotal = validation.computation.audit.computedTotal;
@@ -128,28 +190,59 @@ export function BillEditorScreen() {
     }
   }, [multiPayer, bill.statedTotal, bill.payers]);
 
+  // เปลี่ยนขั้นแล้วต้องเริ่มอ่านจากบน ไม่ใช่ค้างอยู่กลางหน้าของขั้นก่อน
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [step]);
+
   const patch = useCallback((changes: Partial<Bill>) => {
     setBill((current) => ({ ...current, ...changes }));
   }, []);
 
-  if (!trip) return <Navigate to="/" replace />;
+  // ปัดกลับทีละขั้น ไม่ใช่หลุดออกจากหน้ากรอกบิลทั้งหน้า
+  const goBack = () => setStep((current) => Math.max(1, current - 1));
+  useBackClose(step > 1, goBack);
+  useBackClose(step > 2, goBack);
+
+  /** ออกจากหน้านี้ กลับไปหน้าที่เปิดมา */
+  const leave = () => {
+    finished.current = true;
+    leaveLayers(() => {
+      if (!presetTreat && Number(window.history.state?.idx ?? 0) > 0) navigate(-1);
+      else navigate(`/trip/${tripId}`, { replace: true });
+    });
+  };
+
+  const withPending = (): Bill => {
+    const item = itemFromPending(pending, members);
+    return item ? { ...bill, items: [...bill.items, item] } : bill;
+  };
+
+  /** ชื่อกับราคาที่พิมพ์ค้างในช่องแล้วกดไปต่อ ต้องนับเป็นรายการ ไม่ใช่หายเงียบๆ */
+  const flushPending = () => {
+    if (!itemFromPending(pending, members)) return;
+    setBill(withPending());
+    setPending(NO_PENDING);
+  };
 
   const commit = () => {
-    const finalBill: Bill = {
-      ...bill,
-      title: bill.title.trim() || 'บิลไม่มีชื่อ',
-      acceptedDifference: acceptDifference || undefined,
-    };
-    useTripStore.getState().saveBill(finalBill);
+    useTripStore.getState().saveBill(withTitle(bill));
     useTripStore.getState().clearDraft(draftKey);
-    navigate(`/trip/${tripId}`, { replace: true });
+    showToast(existing ? 'บันทึกการแก้ไขแล้ว' : 'เพิ่มบิลแล้ว');
+    leave();
   };
 
   const save = () => {
+    // มีรายการค้างอยู่ ยอดจะเปลี่ยน ต้องให้เห็นยอดใหม่ก่อน ไม่ใช่บันทึกทับไปเลย
+    if (itemFromPending(pending, members)) {
+      flushPending();
+      showToast('เพิ่มรายการที่พิมพ์ค้างไว้ให้แล้ว ตรวจยอดอีกครั้ง');
+      return;
+    }
     if (!validation.canSave) return;
     // แก้บิลที่มีคนจ่ายไปแล้ว — ต้องแจ้งว่าส่วนต่างเปลี่ยนไปเท่าไร ไม่ลบ settlement เดิม
     if (existing) {
-      const changes = balanceChanges(tripId, { ...bill, acceptedDifference: acceptDifference || undefined }, members);
+      const changes = balanceChanges(tripId, bill, members);
       if (changes.length > 0) {
         setChangeReview(changes);
         return;
@@ -158,112 +251,126 @@ export function BillEditorScreen() {
     commit();
   };
 
-  const goNext = () => setStep((current) => Math.min(6, current + 1));
-  const goBack = () => (step === 1 ? navigate(-1) : setStep((current) => current - 1));
+  const goTo = (next: number) => {
+    flushPending();
+    setStep(next);
+  };
+
+  /** คืนรายการที่ลบ ลงบนบิลปัจจุบัน ไม่ใช่บิลตอนที่ลบ ระหว่างนั้นอาจแก้อย่างอื่นไปแล้ว */
+  const restoreItem = (item: LineItem, at: number) =>
+    setBill((current) => {
+      if (current.items.some((other) => other.id === item.id)) return current;
+      const items = [...current.items];
+      items.splice(at, 0, item);
+      return { ...current, items };
+    });
+
+  const hasContent = Boolean(draft) || JSON.stringify(bill) !== saved.current;
+  const touchTotal = () => setTotalTouched(true);
+  const foreign = Boolean(bill.currency && bill.currency !== HOME_CURRENCY);
 
   return (
-    <div className="min-h-dvh pb-28">
+    <div className="min-h-dvh pb-32">
       <AppBar
         title={existing ? 'แก้ไขบิล' : 'เพิ่มบิล'}
-        subtitle={`${step}/6 · ${STEP_TITLES[step - 1]}`}
-        back={goBack}
+        back={step > 1 ? goBack : `/trip/${tripId}`}
         action={
-          <button
-            type="button"
-            className="tap px-3 text-[13px] text-ink-soft"
-            onClick={() => {
-              useTripStore.getState().clearDraft(draftKey);
-              navigate(`/trip/${tripId}`);
-            }}
-          >
-            ทิ้งร่าง
-          </button>
+          hasContent && (
+            <button
+              type="button"
+              className="tap px-3 text-[14px] text-ink-soft"
+              onClick={() => setDiscarding(true)}
+            >
+              {existing ? 'ยกเลิก' : 'ทิ้งบิล'}
+            </button>
+          )
         }
       />
 
-      <div className="flex gap-1 px-5 pt-3">
-        {STEP_TITLES.map((title, index) => (
-          <button
-            key={title}
-            type="button"
-            aria-label={`ไปขั้นที่ ${index + 1} ${title}`}
-            className={`h-1 flex-1 ${index + 1 <= step ? 'bg-accent' : 'bg-rule'}`}
-            onClick={() => setStep(index + 1)}
-          />
-        ))}
-      </div>
+      <nav aria-label="ขั้นตอน" className="grid grid-cols-3 gap-2 px-4">
+        {STEPS.map((title, index) => {
+          const current = index + 1 === step;
+          return (
+            <button
+              key={title}
+              type="button"
+              aria-current={current ? 'step' : undefined}
+              className={`min-h-touch border-b-[3px] text-[14px] ${
+                current
+                  ? 'border-accent font-semibold text-accent'
+                  : index + 1 < step
+                    ? 'border-accent/40 text-ink'
+                    : 'border-rule text-ink-soft'
+              }`}
+              onClick={() => goTo(index + 1)}
+            >
+              {index + 1}. {title}
+            </button>
+          );
+        })}
+      </nav>
 
-      {restored && (
-        <p className="mx-5 mt-3 border-l-2 border-accent bg-accent-soft px-3 py-2 text-2xs text-ink-soft">
-          กู้ร่างที่กรอกค้างไว้ให้แล้ว
-        </p>
-      )}
-
-      <div className="px-5 py-5">
+      <div className="space-y-3 px-4 py-4">
+        {draft && step === draft.step && (
+          <p className="text-2xs text-ink-soft">เปิดต่อจากที่กรอกค้างไว้</p>
+        )}
         {step === 1 && (
-          <StepHeader
+          <StepItems
             bill={bill}
             patch={patch}
             tripId={tripId}
             members={members}
-            onScanned={() => setStep(2)}
-            onTotalTouched={() => setTotalTouched(true)}
+            multiPayer={multiPayer}
+            pending={pending}
+            setPending={setPending}
+            onTotalTouched={touchTotal}
+            onRestore={restoreItem}
+            onCurrency={(code, rate) => setBill((current) => withCurrency(current, code, rate))}
           />
         )}
         {step === 2 && (
-          <StepItems
-            bill={bill}
-            patch={patch}
-            members={members}
-            multiPayer={multiPayer}
-            onTotalTouched={() => setTotalTouched(true)}
-          />
+          <>
+            <section className="card p-4">
+              <StepPayers
+                bill={bill}
+                patch={patch}
+                members={members}
+                multi={multiPayer}
+                setMulti={setMultiPayer}
+              />
+            </section>
+            <StepAssign bill={bill} patch={patch} members={members} />
+          </>
         )}
-        {step === 3 && <StepAssign bill={bill} patch={patch} members={members} />}
-        {step === 4 && (
-          <StepFees
-            bill={bill}
-            patch={patch}
-            computedTotal={computedTotal}
-            onTotalTouched={() => setTotalTouched(true)}
-          />
-        )}
-        {step === 5 && (
-          <StepPayers
-            bill={bill}
-            patch={patch}
-            members={members}
-            multi={multiPayer}
-            setMulti={setMultiPayer}
-          />
-        )}
-        {step === 6 && (
-          <StepReview
-            bill={bill}
-            patch={patch}
-            members={members}
-            validation={validation}
-            acceptDifference={acceptDifference}
-            onAccept={() => setAcceptDifference(true)}
-            onTotalTouched={() => setTotalTouched(true)}
-          />
+        {step === 3 && (
+          <>
+            <section className="card p-4">
+              <StepFees bill={bill} patch={patch} />
+            </section>
+            <section className="card p-4">
+              <StepReview
+                bill={bill}
+                patch={patch}
+                members={members}
+                validation={validation}
+                onTotalTouched={touchTotal}
+              />
+            </section>
+          </>
         )}
       </div>
 
-      <div className="dock fixed inset-x-0 z-30 mx-auto flex max-w-[430px] items-center gap-2 border-t border-rule bg-paper/95 px-3 pt-3 backdrop-blur">
-        <span className="min-w-0 flex-1 pl-1">
-          <span className="block text-2xs text-ink-soft">ยอดบนบิล</span>
+      <div className="dock fixed inset-x-0 z-30 mx-auto flex max-w-[430px] items-center gap-2 border-t border-rule bg-paper px-4 pt-3">
+        <span className="min-w-0 flex-1">
+          <span className="block text-2xs text-ink-soft">ยอดบิล</span>
           <Amount value={bill.statedTotal} size="lg" currency={bill.currency} />
-          {bill.statedTotal > 0 &&
-            bill.currency &&
-            bill.currency !== HOME_CURRENCY &&
-            isUsableRate(bill.exchangeRate) && (
-              <span className="block text-2xs text-ink-soft">
-                ≈ {formatMoney(toHome(bill.statedTotal, bill.exchangeRate))} บาท
-              </span>
-            )}
+          {bill.statedTotal > 0 && foreign && isUsableRate(bill.exchangeRate) && (
+            <span className="block text-2xs text-ink-soft">
+              ≈ {formatMoney(toHome(bill.statedTotal, bill.exchangeRate))} บาท
+            </span>
+          )}
         </span>
-        {step < 6 ? (
+        {step < LAST_STEP ? (
           <>
             {/* บิลครบเงื่อนไขแล้วก็ไม่ต้องเดินผ่านหน้าที่เหลือ ข้ามมาบันทึกได้เลย */}
             {validation.canSave && (
@@ -271,7 +378,7 @@ export function BillEditorScreen() {
                 บันทึกเลย
               </button>
             )}
-            <button type="button" className="btn-primary min-w-[7rem]" onClick={goNext}>
+            <button type="button" className="btn-primary min-w-[6.5rem]" onClick={() => goTo(step + 1)}>
               ต่อไป
             </button>
           </>
@@ -286,6 +393,31 @@ export function BillEditorScreen() {
           </button>
         )}
       </div>
+
+      <Sheet
+        open={discarding}
+        title={existing ? 'ยกเลิกการแก้ไข' : 'ทิ้งบิลนี้'}
+        onClose={() => setDiscarding(false)}
+      >
+        <p className="text-[15px]">
+          {existing
+            ? 'บิลเดิมจะยังอยู่ แต่สิ่งที่แก้รอบนี้จะหายไป'
+            : 'รายการและรูปที่ใส่ไว้ในบิลนี้จะหายไป'}
+        </p>
+        <button
+          type="button"
+          className="btn-danger mt-5 w-full"
+          onClick={() => {
+            useTripStore.getState().clearDraft(draftKey);
+            leave();
+          }}
+        >
+          {existing ? 'ทิ้งการแก้ไข' : 'ทิ้งบิล'}
+        </button>
+        <button type="button" className="btn-quiet mt-2 w-full" onClick={() => setDiscarding(false)}>
+          กรอกต่อ
+        </button>
+      </Sheet>
 
       <Sheet
         open={changeReview !== null}
@@ -315,104 +447,95 @@ export function BillEditorScreen() {
   );
 }
 
-// ── Step 1 ───────────────────────────────────────────────────────────────
+// ── ขั้น 1: รายการ ────────────────────────────────────────────────────────
 
-function StepHeader({
+/**
+ * ของที่ใช้น้อย พับเก็บไว้แต่ยังเห็นค่าปัจจุบันบนหัว
+ * เปิดให้เองเมื่อมีเรื่องที่ต้องกรอก คืออัตราแลกเปลี่ยนที่ยังไม่ครบ
+ */
+function BillDetails({
   bill,
   patch,
   tripId,
-  members,
-  onScanned,
-  onTotalTouched,
+  onCurrency,
 }: {
   bill: Bill;
   patch: (changes: Partial<Bill>) => void;
   tripId: string;
-  members: Member[];
-  /** พาไปหน้ารายการ หลังใส่ของที่สแกนได้ลงบิลแล้ว */
-  onScanned: () => void;
-  onTotalTouched: () => void;
+  onCurrency: (code: string | undefined, rate?: ExchangeRate) => void;
 }) {
+  const foreign = Boolean(bill.currency && bill.currency !== HOME_CURRENCY);
+  const [open, setOpen] = useState(foreign && !isUsableRate(bill.exchangeRate));
+  const summary = [
+    formatDate(bill.date),
+    CATEGORY_LABEL[bill.category],
+    currencyOf(bill.currency).name,
+    bill.photoIds?.length ? `${bill.photoIds.length} รูป` : null,
+  ].filter(Boolean);
+
   return (
-    <div>
-      <label className="block">
-        <span className="text-2xs uppercase tracking-wide text-ink-soft">ชื่อร้าน</span>
-        <input
-          className="field text-[19px]"
-          value={bill.title}
-          placeholder="เช่น Bekku Tonkatsu"
-          autoFocus
-          {...noAutofill}
-          onChange={(event) => patch({ title: event.target.value })}
-        />
-      </label>
+    <section className="card">
+      <button
+        type="button"
+        aria-expanded={open}
+        className="flex min-h-[3.25rem] w-full items-center gap-2 px-4 text-left"
+        onClick={() => setOpen((current) => !current)}
+      >
+        <span className="min-w-0 flex-1">
+          <span className="block text-[14px] font-medium">วันที่ หมวด สกุลเงิน รูป</span>
+          <span className="block truncate text-2xs text-ink-soft">{summary.join(' · ')}</span>
+        </span>
+        <Icon name="next" className={`text-ink-soft transition ${open ? 'rotate-90' : ''}`} />
+      </button>
 
-      <div className="mt-4">
-        <TextField label="วันที่" value={bill.date} onChange={(date) => patch({ date })} type="date" />
-      </div>
+      {open && (
+        <div className="space-y-5 px-4 pb-4">
+          <TextField label="วันที่" value={bill.date} onChange={(date) => patch({ date })} type="date" />
 
-      <p className="mt-6 text-2xs uppercase tracking-wide text-ink-soft">หมวด</p>
-      <div className="mt-2 flex flex-wrap gap-2">
-        {CATEGORIES.map((category) => (
-          <button
-            key={category}
-            type="button"
-            className={`tap border px-3 text-[13px] ${
-              bill.category === category ? 'border-ink bg-ink text-paper' : 'border-rule text-ink-soft'
-            }`}
-            onClick={() => patch({ category: category as Category })}
-          >
-            {CATEGORY_LABEL[category]}
-          </button>
-        ))}
-      </div>
+          <div>
+            <p className="label">หมวด</p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {CATEGORIES.map((category) => (
+                <button
+                  key={category}
+                  type="button"
+                  aria-pressed={bill.category === category}
+                  className={`chip ${bill.category === category ? 'chip-on' : ''}`}
+                  onClick={() => patch({ category: category as Category })}
+                >
+                  <Icon name={category} size={18} />
+                  {CATEGORY_LABEL[category]}
+                </button>
+              ))}
+            </div>
+          </div>
 
-      <CurrencyPicker bill={bill} patch={patch} tripId={tripId} />
+          <CurrencyPicker bill={bill} patch={patch} tripId={tripId} onCurrency={onCurrency} />
 
-      <div className="mt-6">
-        <TextField
-          label="เลขที่บิล"
-          value={bill.refNumber ?? ''}
-          onChange={(refNumber) => patch({ refNumber })}
-          placeholder="ไม่ใส่ก็ได้"
-        />
-      </div>
-      <div className="mt-4">
-        <TextField
-          label="หมายเหตุ"
-          value={bill.note ?? ''}
-          onChange={(note) => patch({ note })}
-          placeholder="ไม่ใส่ก็ได้"
-        />
-      </div>
+          <div>
+            <PhotoAttach
+              label="รูปบิล"
+              ids={bill.photoIds ?? []}
+              onChange={(photoIds) => patch({ photoIds: photoIds.length > 0 ? photoIds : undefined })}
+            />
+            <p className="mt-1 text-2xs text-ink-soft">รูปอยู่ในเครื่องนี้เท่านั้น ไม่ได้ส่งไปไหน</p>
+          </div>
 
-      <div className="mt-6">
-        <PhotoAttach
-          label="รูปบิล"
-          ids={bill.photoIds ?? []}
-          onChange={(photoIds) => patch({ photoIds: photoIds.length > 0 ? photoIds : undefined })}
-        />
-        <p className="mt-1 text-2xs text-ink-faint">
-          เก็บไว้เทียบตอนมีคนสงสัยยอด รูปอยู่ในเครื่องนี้เท่านั้น ไม่ได้ส่งไปไหน
-        </p>
-
-        {/*
-          ปุ่มสแกนอยู่ตรงนี้ด้วย ไม่ใช่เฉพาะหน้ารายการ
-          คนถ่ายรูปบิลตรงนี้เสร็จแล้วอยากได้รายการเลย ไม่ควรต้องไปหาปุ่มอีกหน้า
-          ใส่ลงบิลเสร็จแล้วพาไปหน้ารายการต่อให้ จะได้เห็นของที่เพิ่งอ่านมาทันที
-        */}
-        <div className="mt-4">
-          <ReceiptScanner
-            bill={bill}
-            members={members}
-            patch={patch}
-            onTotalTouched={onTotalTouched}
-            prominent={bill.items.length === 0}
-            onApplied={onScanned}
+          <TextField
+            label="เลขที่บิล"
+            value={bill.refNumber ?? ''}
+            onChange={(refNumber) => patch({ refNumber: refNumber || undefined })}
+            placeholder="ไม่ใส่ก็ได้"
+          />
+          <TextField
+            label="หมายเหตุ"
+            value={bill.note ?? ''}
+            onChange={(note) => patch({ note: note || undefined })}
+            placeholder="ไม่ใส่ก็ได้"
           />
         </div>
-      </div>
-    </div>
+      )}
+    </section>
   );
 }
 
@@ -426,10 +549,12 @@ function CurrencyPicker({
   bill,
   patch,
   tripId,
+  onCurrency,
 }: {
   bill: Bill;
   patch: (changes: Partial<Bill>) => void;
   tripId: string;
+  onCurrency: (code: string | undefined, rate?: ExchangeRate) => void;
 }) {
   const code = bill.currency ?? HOME_CURRENCY;
   const foreign = code !== HOME_CURRENCY;
@@ -461,12 +586,13 @@ function CurrencyPicker({
    */
   const setCurrency = (next: string) => {
     if (next === HOME_CURRENCY) {
-      patch({ currency: undefined, exchangeRate: undefined });
+      onCurrency(undefined);
       useTripStore.getState().setTripCurrency(tripId, undefined);
       return;
     }
-    // สกุลใหม่ ใช้อัตราที่ทริปเคยจำไว้ของสกุลนั้นก่อน
-    patch({ currency: next, exchangeRate: trip?.rates?.[next] ?? bill.exchangeRate });
+    if (next === code) return;
+    // ใช้อัตราที่ทริปเคยจำไว้ของสกุลนั้นเท่านั้น ห้ามเอาอัตราของสกุลเดิมติดมา
+    onCurrency(next, trip?.rates?.[next]);
     useTripStore.getState().setTripCurrency(tripId, next);
   };
 
@@ -478,16 +604,15 @@ function CurrencyPicker({
   };
 
   return (
-    <div className="mt-7">
-      <p className="text-2xs uppercase tracking-wide text-ink-soft">สกุลเงินที่จ่าย</p>
-      <div className="-mx-5 mt-2 flex gap-2 overflow-x-auto px-5 pb-1">
+    <div>
+      <p className="label">สกุลเงินที่จ่าย</p>
+      <div className="no-scrollbar -mx-4 mt-2 flex gap-2 overflow-x-auto px-4 pb-1">
         {Object.values(CURRENCIES).map((currency) => (
           <button
             key={currency.code}
             type="button"
-            className={`shrink-0 border px-3 py-1.5 text-[13px] ${
-              code === currency.code ? 'border-ink bg-ink text-paper' : 'border-rule text-ink-soft'
-            }`}
+            aria-pressed={code === currency.code}
+            className={`chip ${code === currency.code ? 'chip-on' : ''}`}
             onClick={() => setCurrency(currency.code)}
           >
             {currency.symbol} {currency.name}
@@ -498,7 +623,7 @@ function CurrencyPicker({
       {foreign && (
         <div className="mt-4 rule-dashed pt-3">
           <p className="text-[13px] font-medium">อัตราแลกเปลี่ยน</p>
-          <p className="text-2xs text-ink-faint">
+          <p className="text-2xs text-ink-soft">
             กรอกตามที่เห็นบนป้ายได้เลย ระบบคิดหนี้เป็นบาทให้เอง
           </p>
           <div className="mt-2 flex items-end gap-2">
@@ -524,13 +649,13 @@ function CurrencyPicker({
           {suggestion && (
             <button
               type="button"
-              className="tap mt-2 text-left text-[13px] text-accent"
+              className="link mt-2 flex-wrap text-left"
               disabled={Boolean(alreadyUsed)}
               onClick={() => setRate(suggestion.rate)}
             >
               {alreadyUsed ? (
                 <span className="text-ink-soft">
-                  ใช้อัตรา {table?.source || 'อ้างอิง'} ของวันที่ {suggestion.usedDate} อยู่
+                  ใช้อัตรา {table?.source || 'อ้างอิง'} ของวันที่ {formatDate(suggestion.usedDate)} อยู่
                   {suggestion.usedDate !== bill.date.slice(0, 10) && ' (วันทำการล่าสุดก่อนวันที่บิล)'}
                 </span>
               ) : (
@@ -538,8 +663,8 @@ function CurrencyPicker({
                   ใช้อัตรา {table?.source || 'อ้างอิง'}{' '}
                   {formatMoney(suggestion.rate.from, code)} {currencyOf(code).name} ={' '}
                   {formatMoney(suggestion.rate.to)} บาท
-                  <span className="mt-0.5 block text-2xs text-ink-faint">
-                    ของวันที่ {suggestion.usedDate}
+                  <span className="mt-0.5 block text-2xs text-ink-soft">
+                    ของวันที่ {formatDate(suggestion.usedDate)}
                     {suggestion.usedDate !== bill.date.slice(0, 10) &&
                       ' — วันทำการล่าสุดก่อนวันที่บิล'}
                   </span>
@@ -550,18 +675,18 @@ function CurrencyPicker({
 
           {foreign && (
             <>
-              <p className="mt-2 text-2xs text-ink-faint">
+              <p className="mt-2 text-2xs text-ink-soft">
                 ถ้ารูดบัตรหรือแลกเงินมาได้เรตอื่น ให้กรอกเรตที่โดนจริงทับลงไป
                 ยอดหารจะได้ตรงกับเงินที่ออกจากกระเป๋าคนจ่าย
               </p>
-              <Link to={`/trip/${tripId}/rate`} className="tap mt-1 block text-[13px] text-accent">
-                เปิดหน้าคิดอัตราแลกเปลี่ยน →
+              <Link to={`/trip/${tripId}/rate`} className="link">
+                เปิดหน้าคิดอัตราแลกเปลี่ยน
               </Link>
             </>
           )}
 
           {!isUsableRate(bill.exchangeRate) && (
-            <p className="mt-2 text-2xs text-owed">ยังกรอกอัตราแลกเปลี่ยนไม่ครบ บันทึกบิลไม่ได้</p>
+            <p className="note-warn mt-2">ยังกรอกอัตราแลกเปลี่ยนไม่ครบ บันทึกบิลไม่ได้</p>
           )}
         </div>
       )}
@@ -569,238 +694,317 @@ function CurrencyPicker({
   );
 }
 
-// ── Step 2 ───────────────────────────────────────────────────────────────
+interface PendingItem {
+  name: string;
+  price: Money | null;
+  quantity: number;
+  /**
+   * ใบเสร็จพิมพ์ยอดรวมของบรรทัด คนกรอกจึงอ่านเลขนั้นมาใส่เป็นปกติ
+   * ตั้งต้นเป็น "รวม" จึงตรงกับสิ่งที่คนเห็นอยู่ตรงหน้ามากกว่า
+   */
+  mode: 'total' | 'unit';
+}
+
+const NO_PENDING: PendingItem = { name: '', price: null, quantity: 1, mode: 'total' };
+
+function entryOf({ price, quantity, mode }: PendingItem) {
+  if (price === null || price === 0) return null;
+  return mode === 'total'
+    ? splitLineTotal(price, quantity)
+    : { unitPrice: price, quantity, merged: false };
+}
+
+function itemFromPending(pending: PendingItem, members: Member[]): LineItem | null {
+  const entry = entryOf(pending);
+  if (!entry) return null;
+  return {
+    id: newId('item-'),
+    name: pending.name.trim() || 'รายการ',
+    unitPrice: entry.unitPrice,
+    quantity: entry.quantity,
+    split: { mode: 'equal', memberIds: members.map((member) => member.id) },
+  };
+}
 
 function StepItems({
   bill,
   patch,
+  tripId,
   members,
   multiPayer,
+  pending,
+  setPending,
   onTotalTouched,
+  onRestore,
+  onCurrency,
 }: {
   bill: Bill;
   patch: (changes: Partial<Bill>) => void;
+  tripId: string;
   members: Member[];
   multiPayer: boolean;
+  pending: PendingItem;
+  setPending: (next: PendingItem) => void;
   onTotalTouched: () => void;
+  onRestore: (item: LineItem, at: number) => void;
+  onCurrency: (code: string | undefined, rate?: ExchangeRate) => void;
 }) {
-  const [name, setName] = useState('');
-  const [price, setPrice] = useState<Money | null>(null);
-  const [quantity, setQuantity] = useState(1);
   const [editingId, setEditingId] = useState<string | null>(null);
-  /**
-   * ใบเสร็จพิมพ์ยอดรวมของบรรทัด คนกรอกจึงอ่านเลขนั้นมาใส่เป็นปกติ
-   * ตั้งต้นเป็น "รวม" จึงตรงกับสิ่งที่คนเห็นอยู่ตรงหน้ามากกว่า
-   * ตอนจำนวน 1 ชิ้นสองโหมดให้ผลเหมือนกัน ตัวเลือกจึงโผล่เฉพาะตอนมีหลายชิ้น
-   */
-  const [priceMode, setPriceMode] = useState<'total' | 'unit'>('total');
   const nameRef = useRef<HTMLInputElement>(null);
   const priceRef = useRef<HTMLInputElement>(null);
-
-  // แก้รายการที่เพิ่มไปแล้วได้ในที่เดิม ไม่ต้องลบทิ้งแล้วพิมพ์ใหม่ทั้งบรรทัด
-  const updateItem = (itemId: string, changes: Partial<LineItem>) => {
-    patch({
-      items: bill.items.map((entry) => (entry.id === itemId ? { ...entry, ...changes } : entry)),
-    });
-  };
-
-  // โหมด "รวม" ตีความราคาที่กรอกเป็นยอดรวมของบรรทัด แล้วหารเป็นราคาต่อชิ้นให้
-  const entry =
-    price === null
-      ? null
-      : priceMode === 'total'
-        ? splitLineTotal(price, quantity)
-        : { unitPrice: price, quantity, merged: false };
+  const entry = entryOf(pending);
+  const change = (changes: Partial<PendingItem>) => setPending({ ...pending, ...changes });
 
   const add = () => {
-    if (!entry) return;
-    const item: LineItem = {
-      id: newId('item-'),
-      name: name.trim() || 'รายการ',
-      unitPrice: entry.unitPrice,
-      quantity: entry.quantity,
-      split: { mode: 'equal', memberIds: members.map((member) => member.id) },
-    };
+    const item = itemFromPending(pending, members);
+    if (!item) return;
     patch({ items: [...bill.items, item] });
-    setName('');
-    setPrice(null);
-    setQuantity(1);
+    setPending({ ...NO_PENDING, mode: pending.mode });
     nameRef.current?.focus();
   };
 
-  const subtotal = sumMoney(bill.items.map(lineTotalOf));
+  const remove = (item: LineItem) => {
+    const at = bill.items.findIndex((other) => other.id === item.id);
+    patch({ items: bill.items.filter((other) => other.id !== item.id) });
+    showToast(`ลบ ${item.name} แล้ว`, {
+      label: 'เลิกทำ',
+      run: () => onRestore(item, at),
+    });
+  };
+
+  const subtotal = safeSum(bill.items.map(lineTotalOf));
 
   return (
-    <div>
-      <div className="flex items-end gap-2">
-        <input
-          ref={nameRef}
-          className="field flex-1"
-          value={name}
-          placeholder="ชื่อรายการ"
-          autoFocus
-          {...noAutofill}
-          enterKeyHint="next"
-          onChange={(event) => setName(event.target.value)}
-          onKeyDown={(event) => {
-            // Enter ที่ช่องชื่อเด้งไปช่องราคา ไม่ใช่เพิ่มรายการทันที
-            // (ของเดิมเพิ่มเลย ทั้งที่ยังไม่ได้ใส่ราคา กดแล้วไม่เกิดอะไรขึ้น)
-            if (event.key === 'Enter') {
+    <>
+      <ReceiptScanner bill={bill} members={members} patch={patch} onTotalTouched={onTotalTouched} />
+
+      <section className="card p-4">
+        <label className="block">
+          <span className="label mb-1 block">ชื่อร้าน</span>
+          <input
+            className="field"
+            value={bill.title}
+            placeholder={bill.items.length > 0 ? fallbackTitle(bill) : 'เช่น ร้านส้มตำ'}
+            {...noAutofill}
+            onChange={(event) => patch({ title: event.target.value })}
+          />
+        </label>
+
+        <div className="mt-4 flex items-baseline justify-between">
+          <h2 className="label">รายการ</h2>
+          {bill.items.length > 0 && (
+            <span className="text-2xs text-ink-soft">แตะรายการเพื่อแก้</span>
+          )}
+        </div>
+        {bill.items.length > 0 && (
+          <ul>
+            {bill.items.map((item) =>
+              editingId === item.id ? (
+                <ItemEditor
+                  key={item.id}
+                  item={item}
+                  currency={bill.currency}
+                  onChange={(changes) =>
+                    patch({
+                      items: bill.items.map((other) =>
+                        other.id === item.id ? { ...other, ...changes } : other,
+                      ),
+                    })
+                  }
+                  onDone={() => setEditingId(null)}
+                />
+              ) : (
+                <li key={item.id} className="flex items-center border-b border-rule">
+                  <button
+                    type="button"
+                    className="flex min-h-[3rem] min-w-0 flex-1 items-center gap-2 py-2 text-left"
+                    aria-label={`แก้ไข ${item.name}`}
+                    onClick={() => setEditingId(item.id)}
+                  >
+                    <span className="min-w-0 flex-1 break-words text-[15px]">
+                      {item.name}
+                      {item.quantity > 1 && <span className="text-ink-soft"> ×{item.quantity}</span>}
+                    </span>
+                    <Amount value={lineTotalOf(item)} currency={bill.currency} className="font-medium" />
+                  </button>
+                  <button
+                    type="button"
+                    className="tap -mr-2 flex items-center justify-center text-ink-faint"
+                    aria-label={`ลบ ${item.name}`}
+                    onClick={() => remove(item)}
+                  >
+                    <Icon name="close" size={18} />
+                  </button>
+                </li>
+              ),
+            )}
+            <li className="flex items-baseline justify-between pt-2">
+              <span className="text-[14px] text-ink-soft">รวม {bill.items.length} รายการ</span>
+              <Amount value={subtotal} size="lg" currency={bill.currency} />
+            </li>
+          </ul>
+        )}
+
+        <div className="mt-2 rounded-2xl bg-paper-sunk/60 p-2">
+          <input
+            ref={nameRef}
+            className="field"
+            value={pending.name}
+            placeholder="ชื่อรายการ"
+            aria-label="ชื่อรายการ"
+            {...noAutofill}
+            enterKeyHint="next"
+            onChange={(event) => change({ name: event.target.value })}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter') return;
               event.preventDefault();
               priceRef.current?.focus();
-            }
-          }}
-        />
-        {/* จำนวนมาก่อนราคา เพราะต้องรู้จำนวนก่อนถึงจะตีความราคาที่กรอกได้ */}
-        <div className="w-16">
-          <QuantityInput
-            value={quantity}
-            onChange={setQuantity}
-            onEnter={() => priceRef.current?.focus()}
+            }}
           />
-        </div>
-        <div className="w-24">
-          <MoneyInput
-            ref={priceRef}
-            value={price}
-            currency={bill.currency}
-            onChange={setPrice}
-            onEnter={add}
-            ariaLabel={priceMode === 'total' ? 'ราคารวม' : 'ราคาต่อชิ้น'}
-          />
-        </div>
-        <button
-          type="button"
-          className="tap mb-0.5 flex h-10 w-10 items-center justify-center bg-accent text-lg text-paper disabled:opacity-30"
-          disabled={price === null}
-          onClick={add}
-          aria-label="เพิ่มรายการ"
-        >
-          +
-        </button>
-      </div>
-
-      {/*
-        เลือกได้ว่าเลขที่กรอกคือยอดรวมของบรรทัดหรือราคาต่อชิ้น
-        โผล่เฉพาะตอนมีหลายชิ้น เพราะชิ้นเดียวสองโหมดให้ผลเหมือนกัน
-      */}
-      {quantity > 1 && (
-        <div className="mt-2">
-          <div className="flex gap-1.5">
-            {(['total', 'unit'] as const).map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                aria-pressed={priceMode === mode}
-                className={`tap border px-3 text-[13px] ${
-                  priceMode === mode ? 'border-ink bg-ink text-paper' : 'border-rule text-ink-soft'
-                }`}
-                onClick={() => setPriceMode(mode)}
-              >
-                {mode === 'total' ? 'ราคาที่กรอก = ยอดรวม' : 'ราคาที่กรอก = ต่อชิ้น'}
-              </button>
-            ))}
+          {/* จำนวนมาก่อนราคา เพราะต้องรู้จำนวนก่อนถึงจะตีความราคาที่กรอกได้ */}
+          <div className="mt-2 flex items-center gap-2">
+            <div className="w-[4.5rem]">
+              <QuantityInput
+                value={pending.quantity}
+                onChange={(quantity) => change({ quantity })}
+                onEnter={() => priceRef.current?.focus()}
+              />
+            </div>
+            <span className="text-[14px] text-ink-soft">ชิ้น</span>
+            <div className="min-w-0 flex-1">
+              <MoneyInput
+                ref={priceRef}
+                value={pending.price}
+                currency={bill.currency}
+                onChange={(price) => change({ price })}
+                onEnter={add}
+                ariaLabel={pending.mode === 'total' ? 'ราคารวม' : 'ราคาต่อชิ้น'}
+              />
+            </div>
+            <button
+              type="button"
+              className="btn-primary !px-3"
+              disabled={!entry}
+              onClick={add}
+              aria-label="เพิ่มรายการ"
+            >
+              <Icon name="plus" />
+            </button>
           </div>
 
-          {entry && (
-            <p className="mt-1.5 text-2xs text-ink-soft">
-              {entry.merged
-                ? `${formatMoney(price ?? 0, bill.currency)} ÷ ${quantity} ไม่ลงตัว — จะบันทึกเป็นรายการเดียว ${formatMoney(price ?? 0, bill.currency)} แบ่งรายชิ้นไม่ได้`
-                : `${formatMoney(entry.unitPrice, bill.currency)} ต่อชิ้น × ${entry.quantity} = ${formatMoney(entry.unitPrice * entry.quantity, bill.currency)}`}
-            </p>
+          {/* ชิ้นเดียวสองโหมดให้ผลเหมือนกัน ตัวเลือกจึงโผล่เฉพาะตอนมีหลายชิ้น */}
+          {pending.quantity > 1 && (
+            <div className="mt-2">
+              <div className="flex gap-2">
+                {(['total', 'unit'] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={pending.mode === mode}
+                    className={`chip ${pending.mode === mode ? 'chip-on' : ''}`}
+                    onClick={() => change({ mode })}
+                  >
+                    {mode === 'total' ? 'ราคารวม' : 'ราคาต่อชิ้น'}
+                  </button>
+                ))}
+              </div>
+              {entry && (
+                <p className="mt-1.5 px-1 text-2xs text-ink-soft">
+                  {entry.merged
+                    ? `${formatMoney(pending.price ?? 0, bill.currency)} ÷ ${pending.quantity} ไม่ลงตัว จะบันทึกเป็นรายการเดียว แบ่งรายชิ้นไม่ได้`
+                    : `${formatMoney(entry.unitPrice, bill.currency)} × ${entry.quantity} = ${formatMoney(entry.unitPrice * entry.quantity, bill.currency)}`}
+                </p>
+              )}
+            </div>
           )}
         </div>
-      )}
 
-      {bill.items.length > 0 && !multiPayer && (
-        <QuickPayer bill={bill} patch={patch} members={members} />
-      )}
+        {bill.items.length > 0 && !multiPayer && (
+          <QuickPayer bill={bill} patch={patch} members={members} />
+        )}
+      </section>
 
-      <div className="mt-3">
-        <ReceiptScanner
-          bill={bill}
-          members={members}
-          patch={patch}
-          onTotalTouched={onTotalTouched}
-          prominent={bill.items.length === 0}
-        />
+      <BillDetails bill={bill} patch={patch} tripId={tripId} onCurrency={onCurrency} />
+    </>
+  );
+}
+
+/** ตัวเลขใหญ่ผิดปกติถูกแจ้งเป็นข้อความอยู่แล้ว ตรงนี้แค่ห้ามทำให้หน้าพัง */
+function safeSum(amounts: Money[]): Money {
+  try {
+    return sumMoney(amounts);
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * แก้รายการในที่เดิม
+ * ราคาที่กรอกคือยอดรวมของบรรทัดเสมอ แก้จำนวนจึงไม่ทำให้ยอดบิลเปลี่ยน
+ * ตรงกับกรณีที่เจอบ่อยสุด คือตัวอ่านบิลได้ยอดถูกแต่จำนวนผิด
+ */
+function ItemEditor({
+  item,
+  currency,
+  onChange,
+  onDone,
+}: {
+  item: LineItem;
+  currency?: string;
+  onChange: (changes: Partial<LineItem>) => void;
+  onDone: () => void;
+}) {
+  const [total, setTotal] = useState<Money>(lineTotalOf(item));
+  const [quantity, setQuantity] = useState(item.quantity);
+  const split = splitLineTotal(total, quantity);
+
+  const update = (nextTotal: Money, nextQuantity: number) => {
+    setTotal(nextTotal);
+    setQuantity(nextQuantity);
+    const next = splitLineTotal(nextTotal, nextQuantity);
+    onChange({ unitPrice: next.unitPrice, quantity: next.quantity });
+  };
+
+  return (
+    <li className="my-2 rounded-2xl border border-accent p-2">
+      <input
+        className="field"
+        value={item.name}
+        aria-label="แก้ชื่อรายการ"
+        autoFocus
+        {...noAutofill}
+        onChange={(event) => onChange({ name: event.target.value })}
+      />
+      <div className="mt-2 flex items-center gap-2">
+        <div className="w-[4.5rem]">
+          <QuantityInput
+            value={quantity}
+            onChange={(value) => update(total, value)}
+            ariaLabel="แก้จำนวน"
+          />
+        </div>
+        <span className="text-[14px] text-ink-soft">ชิ้น</span>
+        <div className="min-w-0 flex-1">
+          <MoneyInput
+            value={total}
+            currency={currency}
+            onChange={(amount) => update(amount ?? 0, quantity)}
+            ariaLabel="แก้ราคารวม"
+            onEnter={onDone}
+          />
+        </div>
+        <button type="button" className="btn-primary !px-3" aria-label="แก้เสร็จแล้ว" onClick={onDone}>
+          <Icon name="check" />
+        </button>
       </div>
-
-      {bill.items.length === 0 ? (
-        <p className="py-10 text-center text-sm text-ink-soft">
-          ยังไม่มีรายการ พิมพ์ชื่อกับราคาแล้วกด + ได้เลย
-        </p>
-      ) : (
-        <ul className="mt-5">
-          {bill.items.map((item) =>
-            editingId === item.id ? (
-              <li key={item.id} className="flex items-end gap-2 border-b border-accent py-2">
-                <input
-                  className="field flex-1"
-                  value={item.name}
-                  aria-label="แก้ชื่อรายการ"
-                  autoFocus
-                  {...noAutofill}
-                  onChange={(event) => updateItem(item.id, { name: event.target.value })}
-                />
-                <div className="w-24">
-                  <MoneyInput
-                    value={item.unitPrice}
-                    currency={bill.currency}
-                    onChange={(amount) => updateItem(item.id, { unitPrice: amount ?? 0 })}
-                    ariaLabel="แก้ราคา"
-                    onEnter={() => setEditingId(null)}
-                  />
-                </div>
-                <div className="w-16">
-                  <QuantityInput
-                    value={item.quantity}
-                    onChange={(value) => updateItem(item.id, { quantity: value })}
-                    ariaLabel="แก้จำนวน"
-                  />
-                </div>
-                <button
-                  type="button"
-                  className="tap mb-0.5 flex h-10 w-10 items-center justify-center bg-settled text-paper"
-                  aria-label="แก้เสร็จแล้ว"
-                  onClick={() => setEditingId(null)}
-                >
-                  ✓
-                </button>
-              </li>
-            ) : (
-              <li key={item.id} className="flex items-baseline gap-2 border-b border-rule py-2.5">
-                <button
-                  type="button"
-                  className="flex min-w-0 flex-1 items-baseline gap-2 py-1 text-left"
-                  aria-label={`แก้ไข ${item.name}`}
-                  onClick={() => setEditingId(item.id)}
-                >
-                  <span className="min-w-0 flex-1 truncate text-[15px]">
-                    {item.name}
-                    {item.quantity > 1 && <span className="text-ink-faint"> ×{item.quantity}</span>}
-                  </span>
-                  <Amount value={lineTotalOf(item)} size="md" currency={bill.currency} />
-                </button>
-                <button
-                  type="button"
-                  className="tap -mr-2 w-8 text-ink-faint"
-                  aria-label={`ลบ ${item.name}`}
-                  onClick={() => patch({ items: bill.items.filter((entry) => entry.id !== item.id) })}
-                >
-                  ×
-                </button>
-              </li>
-            ),
-          )}
-          <li className="rule-dashed mt-1 flex items-baseline justify-between pt-2">
-            <span className="text-[13px] text-ink-soft">รวม {bill.items.length} รายการ</span>
-            <Amount value={subtotal} size="lg" currency={bill.currency} />
-          </li>
-          <li className="pt-1 text-2xs text-ink-faint">แตะที่รายการเพื่อแก้ชื่อ ราคา หรือจำนวน</li>
-        </ul>
-      )}
-    </div>
+      <p className="mt-1.5 px-1 text-2xs text-ink-soft">
+        {split.merged
+          ? `ราคารวมหาร ${quantity} ไม่ลงตัว จะเก็บเป็นรายการเดียว`
+          : quantity > 1
+            ? `ราคารวม ตกชิ้นละ ${formatMoney(split.unitPrice, currency)}`
+            : 'ราคารวมของรายการนี้'}
+      </p>
+    </li>
   );
 }
 
@@ -825,9 +1029,9 @@ function QuickPayer({
   const current = bill.payers.length === 1 ? bill.payers[0].memberId : null;
 
   return (
-    <div className="rule-solid mt-5 pt-4">
-      <p className="text-2xs uppercase tracking-wide text-ink-soft">ใครออกเงินให้ร้าน</p>
-      <div className="mt-2 flex flex-wrap gap-1.5">
+    <div className="mt-4 border-t border-rule pt-4">
+      <h2 className="label">ใครจ่ายเงินให้ร้าน</h2>
+      <div className="mt-2 flex flex-wrap gap-2">
         {members.map((member) => {
           const active = current === member.id;
           return (
@@ -835,16 +1039,14 @@ function QuickPayer({
               key={member.id}
               type="button"
               aria-pressed={active}
-              className={`tap flex items-center gap-1.5 border px-2.5 text-[13px] ${
-                active ? 'border-ink bg-ink text-paper' : 'border-rule text-ink-soft'
-              }`}
+              className={`chip ${active ? 'chip-on' : ''}`}
               onClick={() =>
                 patch({
                   payers: active ? [] : [{ memberId: member.id, amount: bill.statedTotal }],
                 })
               }
             >
-              <Avatar member={member} size={20} dimmed={!active} />
+              <Avatar member={member} size={24} />
               {member.name}
             </button>
           );
@@ -854,7 +1056,7 @@ function QuickPayer({
   );
 }
 
-// ── Step 3 ───────────────────────────────────────────────────────────────
+// ── ขั้น 2: หารกัน ───────────────────────────────────────────────────────────────
 
 function StepAssign({
   bill,
@@ -872,11 +1074,16 @@ function StepAssign({
   };
 
   if (bill.items.length === 0) {
-    return <p className="py-10 text-center text-sm text-ink-soft">ย้อนกลับไปเพิ่มรายการก่อน</p>;
+    return (
+      <p className="card p-6 text-center text-[14px] text-ink-soft">
+        ยังไม่มีรายการ กลับไปขั้นแรกเพื่อเพิ่มก่อน
+      </p>
+    );
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-3">
+      <h2 className="px-1 pt-2 text-[16px] font-semibold">ใครกินอะไร</h2>
       {bill.items.map((item) => (
         <ItemAssign
           key={item.id}
@@ -907,12 +1114,12 @@ function AssignRunningTotal({ bill, members }: { bill: Bill; members: Member[] }
   if (assigned === 0) return null;
 
   return (
-    <div className="rule-solid pt-4">
+    <div className="card p-4">
       <div className="flex items-baseline justify-between">
-        <p className="text-2xs uppercase tracking-wide text-ink-soft">
+        <p className="label">
           {pending.length === 0 ? 'สรุปรายคน' : 'สรุปเท่าที่ระบุแล้ว'}
         </p>
-        <p className="text-2xs text-ink-faint">
+        <p className="text-2xs text-ink-soft">
           ระบุแล้ว {assigned}/{bill.items.length} รายการ
         </p>
       </div>
@@ -957,11 +1164,26 @@ function ItemAssign({
   const byRatioMode = item.split.mode === 'byRatio';
   const units = item.split.mode === 'byUnit' ? item.split.units : {};
   const ratios = item.split.mode === 'byRatio' ? item.split.ratios : {};
-  const assigned = sumMoney(Object.values(units));
+  const assigned = Object.values(units).reduce((total, value) => total + value, 0);
+  const everyone = members.map((member) => member.id);
+  /**
+   * กลับไปหารเท่า ต้องเอาทุกคนที่เกี่ยวข้อง ไม่ใช่เฉพาะคนที่มีชิ้นอยู่ตอนนี้
+   * โหมดแบ่งชิ้นเริ่มจากศูนย์ทุกคน เพราะแจกให้ก่อนแล้วจะดูเหมือนแบ่งเสร็จทั้งที่ยังไม่ได้เลือก
+   */
+  const backToEqual = (parts: Record<string, number>) => {
+    const ids = Object.keys(parts).filter((id) => everyone.includes(id));
+    onChange({ mode: 'equal', memberIds: ids.length > 0 ? ids : everyone });
+  };
 
   const toggle = (memberId: string) => {
     if (item.split.mode === 'byUnit') {
-      const next = { ...units, [memberId]: (units[memberId] ?? 0) > 0 ? 0 : 1 };
+      const had = (units[memberId] ?? 0) > 0;
+      // แจกครบแล้ว แตะคนเพิ่มจะกลายเป็น 6 จาก 5 ชิ้น
+      if (!had && assigned >= item.quantity) {
+        showToast('แบ่งครบทุกชิ้นแล้ว ลดของคนอื่นก่อน');
+        return;
+      }
+      const next = { ...units, [memberId]: had ? 0 : 1 };
       onChange({ mode: 'byUnit', units: next });
       return;
     }
@@ -979,9 +1201,9 @@ function ItemAssign({
   };
 
   return (
-    <div className="rule-solid pt-3">
-      <div className="flex items-baseline justify-between">
-        <span className="min-w-0 flex-1 truncate text-[15px] font-medium">
+    <div className="card p-4">
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="min-w-0 flex-1 break-words text-[15px] font-medium">
           {item.name}
           {item.quantity > 1 && <span className="text-ink-faint"> ×{item.quantity}</span>}
         </span>
@@ -999,12 +1221,11 @@ function ItemAssign({
             <span key={member.id} className="inline-flex items-center gap-1">
               <button
                 type="button"
-                className={`tap flex items-center gap-1.5 border px-2 py-1 text-[13px] ${
-                  on ? 'border-ink bg-ink text-paper' : 'border-rule text-ink-soft'
-                }`}
+                aria-pressed={on}
+                className={`chip ${on ? 'chip-on' : ''}`}
                 onClick={() => toggle(member.id)}
               >
-                <Avatar member={member} size={22} dimmed={!on && item.split.mode === 'excluded'} />
+                <Avatar member={member} size={24} dimmed={!on} />
                 {member.name}
               </button>
               {byUnitMode && on && (
@@ -1025,17 +1246,18 @@ function ItemAssign({
         })}
       </div>
 
-      <div className="mt-2 flex flex-wrap items-center gap-3 text-[13px]">
+      <div className="mt-1 flex flex-wrap items-center gap-x-4">
         <button
           type="button"
-          className="tap text-accent"
+          className="link"
           onClick={() => onChange({ mode: 'equal', memberIds: members.map((member) => member.id) })}
         >
           ทุกคน
         </button>
         <button
           type="button"
-          className={`tap ${item.split.mode === 'excluded' ? 'font-medium text-ink' : 'text-accent'}`}
+          aria-pressed={item.split.mode === 'excluded'}
+          className="link"
           onClick={() =>
             onChange(
               item.split.mode === 'excluded'
@@ -1044,34 +1266,34 @@ function ItemAssign({
             )
           }
         >
-          ไม่คิดเงิน
+          {item.split.mode === 'excluded' ? 'คิดเงินตามปกติ' : 'ไม่คิดเงิน'}
         </button>
         {item.quantity > 1 && !byRatioMode && (
           <button
             type="button"
-            className="tap text-accent"
+            className="link"
             onClick={() =>
               byUnitMode
-                ? onChange({ mode: 'equal', memberIds: [...selected] })
+                ? backToEqual(units)
                 : onChange({
                     mode: 'byUnit',
-                    units: Object.fromEntries([...selected].map((id, index) => [id, index === 0 ? item.quantity : 0])),
+                    units: Object.fromEntries((selected.size ? [...selected] : everyone).map((id) => [id, 0])),
                   })
             }
           >
-            {byUnitMode ? 'กลับไปหารเท่า' : 'กำหนดจำนวนต่อคน'}
+            {byUnitMode ? 'กลับไปหารเท่า' : 'แบ่งเป็นชิ้น'}
           </button>
         )}
         {!byUnitMode && (
           <button
             type="button"
-            className="tap text-accent"
+            className="link"
             onClick={() =>
               byRatioMode
-                ? onChange({ mode: 'equal', memberIds: [...selected] })
+                ? backToEqual(ratios)
                 : onChange({
                     mode: 'byRatio',
-                    ratios: Object.fromEntries([...selected].map((id) => [id, 1])),
+                    ratios: Object.fromEntries((selected.size ? [...selected] : everyone).map((id) => [id, 1])),
                   })
             }
           >
@@ -1133,30 +1355,26 @@ function describeSplit(
   }
 }
 
-// ── Step 4 ───────────────────────────────────────────────────────────────
+// ── ขั้น 3: ตรวจยอด ───────────────────────────────────────────────────────
 
 function StepFees({
   bill,
   patch,
-  computedTotal,
-  onTotalTouched,
 }: {
   bill: Bill;
   patch: (changes: Partial<Bill>) => void;
-  computedTotal: Money;
-  onTotalTouched: () => void;
 }) {
   return (
-    <div className="space-y-7">
+    <div className="space-y-4">
+      <h2 className="text-[16px] font-semibold">ส่วนลดและค่าธรรมเนียม</h2>
       <AdjustmentField
-        label="ส่วนลดท้ายบิล"
-        hint="กระจายให้ทุกคนตามสัดส่วนที่สั่ง"
+        label="ส่วนลด"
         value={bill.discount}
         currency={bill.currency}
         onChange={(discount) => patch({ discount })}
       />
       <AdjustmentField
-        label="ค่าบริการ (Service Charge)"
+        label="ค่าบริการ"
         value={bill.serviceCharge}
         currency={bill.currency}
         onChange={(serviceCharge) => patch({ serviceCharge })}
@@ -1167,91 +1385,70 @@ function StepFees({
         currency={bill.currency}
         onChange={(vat) => patch({ vat })}
       />
-
-      <div className="rule-dashed pt-4">
-        <StatedTotalField
-          bill={bill}
-          patch={patch}
-          computedTotal={computedTotal}
-          onTotalTouched={onTotalTouched}
-        />
-      </div>
     </div>
   );
 }
 
 function AdjustmentField({
   label,
-  hint,
   value,
   currency,
   onChange,
 }: {
   label: string;
-  hint?: string;
   value: Adjustment;
   currency?: string;
   onChange: (value: Adjustment) => void;
 }) {
   return (
     <div>
-      <div className="flex items-baseline justify-between">
-        <span className="text-[15px] font-medium">{label}</span>
-        <label className="flex items-center gap-1.5 text-[13px] text-ink-soft">
-          <input
-            type="checkbox"
-            className="h-4 w-4 accent-[#7C2D12]"
-            checked={value.included}
-            onChange={(event) => onChange({ ...value, included: event.target.checked })}
-          />
-          รวมในราคาแล้ว
-        </label>
-      </div>
-      {hint && <p className="text-2xs text-ink-faint">{hint}</p>}
-
-      <div className="mt-2 flex items-end gap-2">
-        <div className="flex">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="w-20 text-[15px]">{label}</span>
+        <div role="group" aria-label={label} className="flex gap-1 rounded-xl bg-paper-sunk p-1">
           {(['none', 'percent', 'amount'] as const).map((mode) => (
             <button
               key={mode}
               type="button"
-              className={`tap border px-3 text-[13px] ${
-                value.mode === mode ? 'border-ink bg-ink text-paper' : 'border-rule text-ink-soft'
+              aria-pressed={value.mode === mode}
+              className={`min-h-touch min-w-touch rounded-lg px-3 text-[14px] ${
+                value.mode === mode ? 'bg-paper font-semibold text-accent shadow-sm' : 'text-ink-soft'
               }`}
-              onClick={() => onChange({ ...value, mode })}
+              // 10% กับ 10 บาทเก็บคนละหน่วย ย้ายเลขข้ามไปตรงๆ จะกลายเป็น 0.10 บาท
+              onClick={() => mode !== value.mode && onChange({ ...value, mode, value: 0 })}
             >
-              {mode === 'none' ? 'ไม่มี' : mode === 'percent' ? '%' : 'บาท'}
+              {mode === 'none' ? 'ไม่มี' : mode === 'percent' ? '%' : currencyOf(currency).name}
             </button>
           ))}
         </div>
-
-        {value.mode === 'percent' && (
-          <input
-            className="field tnum w-20 text-right"
-            inputMode="decimal"
-            aria-label={`${label} เป็นเปอร์เซ็นต์`}
-            value={value.value || ''}
-            {...noAutofill}
-            onFocus={(event) => event.currentTarget.select()}
-            onChange={(event) =>
-              onChange({ ...value, value: Number(event.target.value.replace(/[^\d.]/g, '')) || 0 })
-            }
-          />
-        )}
-        {value.mode === 'amount' && (
-          <div className="w-28">
-            <MoneyInput
-              value={value.value || null}
-              currency={currency}
-              onChange={(amount) => onChange({ ...value, value: amount ?? 0 })}
-              ariaLabel={`${label} เป็นจำนวนเงิน`}
-            />
+        {value.mode !== 'none' && (
+          <div className="min-w-[5.5rem] flex-1">
+            {value.mode === 'percent' ? (
+              <PercentInput
+                value={value.value}
+                ariaLabel={`${label} เป็นเปอร์เซ็นต์`}
+                onChange={(percent) => onChange({ ...value, value: percent })}
+              />
+            ) : (
+              <MoneyInput
+                value={value.value || null}
+                currency={currency}
+                onChange={(amount) => onChange({ ...value, value: amount ?? 0 })}
+                ariaLabel={`${label} เป็นจำนวนเงิน`}
+              />
+            )}
           </div>
         )}
       </div>
-
-      {value.included && value.mode !== 'none' && (
-        <p className="mt-1 text-2xs text-ink-soft">ติ๊ก "รวมในราคาแล้ว" ไว้ ระบบจะไม่บวกซ้ำ</p>
+      {value.mode !== 'none' && (
+        <label className="flex min-h-touch items-center gap-2 text-[14px] text-ink-soft">
+          <input
+            type="checkbox"
+            className="h-5 w-5 accent-accent"
+            checked={value.included}
+            onChange={(event) => onChange({ ...value, included: event.target.checked })}
+          />
+          รวมในราคาแล้ว ไม่ต้องคิดเพิ่ม
+        </label>
       )}
     </div>
   );
@@ -1271,8 +1468,8 @@ function StatedTotalField({
   const difference = bill.statedTotal - computedTotal;
   return (
     <div>
-      <div className="flex items-baseline justify-between">
-        <span className="text-[15px] font-medium">ยอดสุทธิบนบิล</span>
+      <div className="mb-2 flex items-baseline justify-between">
+        <h2 className="text-[16px] font-semibold">ยอดสุทธิบนบิล</h2>
         <span className="text-2xs text-ink-soft">
           คำนวณได้ {formatMoney(computedTotal, bill.currency)}
         </span>
@@ -1284,13 +1481,18 @@ function StatedTotalField({
           onTotalTouched();
           patch({ statedTotal: amount ?? 0 });
         }}
-        className="text-xl"
+        className="text-xl font-semibold"
         ariaLabel="ยอดสุทธิบนบิล"
       />
       {difference !== 0 && (
         <p className="mt-1 text-2xs text-owed">
           ต่างจากที่คำนวณได้ {formatMoney(Math.abs(difference), bill.currency)}
         </p>
+      )}
+      {difference !== 0 && computedTotal > 0 && (
+        <button type="button" className="link" onClick={() => patch({ statedTotal: computedTotal })}>
+          ใช้ยอดที่คำนวณได้ {formatMoney(computedTotal, bill.currency)}
+        </button>
       )}
 
       <ScanAmount
@@ -1306,7 +1508,7 @@ function StatedTotalField({
   );
 }
 
-// ── Step 5 ───────────────────────────────────────────────────────────────
+// ── ผู้จ่ายและคนเลี้ยง ───────────────────────────────────────────────────────────────
 
 function StepPayers({
   bill,
@@ -1321,7 +1523,7 @@ function StepPayers({
   multi: boolean;
   setMulti: (value: boolean) => void;
 }) {
-  const paidTotal = sumMoney(bill.payers.map((payer) => payer.amount));
+  const paidTotal = safeSum(bill.payers.map((payer) => payer.amount));
   const remaining = bill.statedTotal - paidTotal;
 
   const setSingle = (memberId: string) => {
@@ -1342,10 +1544,8 @@ function StepPayers({
 
   return (
     <div>
-      <TreatPicker bill={bill} patch={patch} members={members} />
-
       {treater && payerNames.length > 0 && (
-        <div className="mb-4 border-l-2 border-rule px-3 py-2">
+        <div className="note mb-4">
           <p className="text-[13px] text-ink-soft">
             {`${payerNames.join(' และ ')}สำรองจ่ายให้ก่อน ${treater.name}จะติดเงินคนที่สำรองจ่ายตามที่แต่ละคนออกไป`}
           </p>
@@ -1355,54 +1555,57 @@ function StepPayers({
           */}
           <button
             type="button"
-            className="tap mt-1 text-left text-[13px] text-accent"
+            className="link text-left"
             onClick={() => {
               setMulti(false);
               patch({ payers: [{ memberId: treater.id, amount: bill.statedTotal }] });
             }}
           >
-            ที่จริง{treater.name}ควักเองคนเดียว →
+            ที่จริง{treater.name}ควักเองคนเดียว
           </button>
         </div>
       )}
 
       {!multi ? (
         <>
-          <p className="text-2xs uppercase tracking-wide text-ink-soft">ใครออกเงินให้ร้าน</p>
-          <ul className="mt-2">
+          <h2 className="text-[16px] font-semibold">ใครจ่ายเงินให้ร้าน</h2>
+          <div className="mt-2 flex flex-wrap gap-2">
             {members.map((member) => {
               const active = bill.payers.length === 1 && bill.payers[0].memberId === member.id;
               return (
-                <li key={member.id}>
-                  <button
-                    type="button"
-                    className={`flex w-full items-center gap-3 border-b border-rule py-3 text-left ${
-                      active ? 'font-medium' : ''
-                    }`}
-                    onClick={() => setSingle(member.id)}
-                  >
-                    <Avatar member={member} size={30} dimmed={!active && bill.payers.length > 0} />
-                    <span className="flex-1 truncate text-[15px]">{member.name}</span>
-                    {active && <Amount value={bill.statedTotal} size="md" />}
-                  </button>
-                </li>
+                <button
+                  key={member.id}
+                  type="button"
+                  aria-pressed={active}
+                  className={`chip ${active ? 'chip-on' : ''}`}
+                  onClick={() => setSingle(member.id)}
+                >
+                  <Avatar member={member} size={24} />
+                  {member.name}
+                </button>
               );
             })}
-          </ul>
+          </div>
           <button
             type="button"
-            className="tap mt-3 text-[13px] text-accent"
+            className="link mt-1"
             onClick={() => setMulti(true)}
           >
-            จ่ายหลายคน
+            ช่วยกันจ่ายหลายคน
           </button>
         </>
       ) : (
         <>
           <div className="flex items-baseline justify-between">
-            <p className="text-2xs uppercase tracking-wide text-ink-soft">ใครจ่ายเท่าไร</p>
-            <button type="button" className="tap text-[13px] text-accent" onClick={() => setMulti(false)}>
-              กลับไปจ่ายคนเดียว
+            <h2 className="text-[16px] font-semibold">ใครจ่ายเท่าไร</h2>
+            <button type="button" className="link" onClick={() => {
+                setMulti(false);
+                // เหลือคนที่จ่ายมากสุดคนเดียว ไม่งั้นรายชื่อเดิมค้างอยู่โดยมองไม่เห็น
+                const main = [...bill.payers].sort((a, b) => b.amount - a.amount)[0];
+                patch({ payers: main ? [{ memberId: main.memberId, amount: bill.statedTotal }] : [] });
+              }}
+            >
+              จ่ายคนเดียว
             </button>
           </div>
           <ul className="mt-2">
@@ -1431,11 +1634,14 @@ function StepPayers({
             <Amount
               value={Math.abs(remaining)}
               size="lg"
+              currency={bill.currency}
               tone={remaining === 0 ? 'settled' : 'owed'}
             />
           </div>
         </>
       )}
+
+      <TreatPicker bill={bill} patch={patch} members={members} />
     </div>
   );
 }
@@ -1477,24 +1683,23 @@ function TreatPicker({
   };
 
   return (
-    <div className="mb-5">
-      <div className="flex items-baseline justify-between">
-        <p className="text-2xs uppercase tracking-wide text-ink-soft">มีใครเลี้ยงไหม</p>
-        <button type="button" className="tap text-[13px] text-accent" onClick={() => setWheelOpen(true)}>
-          กงล้อแห่งโชคชะตา
+    <div className="mt-4 border-t border-rule pt-3">
+      <div className="flex items-center justify-between">
+        <h2 className="text-[16px] font-semibold">มีใครเลี้ยงไหม</h2>
+        <button type="button" className="link" onClick={() => setWheelOpen(true)}>
+          <Icon name="wheel" size={18} />
+          สุ่มคนเลี้ยง
         </button>
       </div>
 
-      <div className="mt-2 flex flex-wrap gap-1.5">
+      <div className="mt-1 flex flex-wrap gap-2">
         <button
           type="button"
           aria-pressed={!bill.treatedBy}
-          className={`tap border px-3 text-[13px] ${
-            bill.treatedBy ? 'border-rule text-ink-soft' : 'border-ink bg-ink text-paper'
-          }`}
+          className={`chip ${bill.treatedBy ? '' : 'chip-on'}`}
           onClick={() => setTreat(undefined)}
         >
-          หารกันตามปกติ
+          หารกันปกติ
         </button>
         {members.map((member) => {
           const active = bill.treatedBy === member.id;
@@ -1503,9 +1708,7 @@ function TreatPicker({
               key={member.id}
               type="button"
               aria-pressed={active}
-              className={`tap border px-3 text-[13px] ${
-                active ? 'border-ink bg-ink text-paper' : 'border-rule text-ink-soft'
-              }`}
+              className={`chip ${active ? 'chip-on' : ''}`}
               onClick={() => setTreat(active ? undefined : member.id)}
             >
               {member.name}เลี้ยง
@@ -1515,7 +1718,7 @@ function TreatPicker({
       </div>
 
       {treater && (
-        <p className="mt-2 border-l-2 border-accent bg-accent-soft px-3 py-2 text-[13px]">
+        <p className="note mt-3">
           {treater.name}รับผิดชอบทั้งบิล คนอื่นไม่ต้องจ่ายสักบาท
           <span className="mt-0.5 block text-2xs text-ink-soft">
             ยังเก็บไว้ว่าใครกินอะไร ดูได้ในหน้าบิล
@@ -1540,23 +1743,19 @@ function TreatPicker({
   );
 }
 
-// ── Step 6 ───────────────────────────────────────────────────────────────
+// ── สรุปก่อนบันทึก ───────────────────────────────────────────────────────────────
 
 function StepReview({
   bill,
   patch,
   members,
   validation,
-  acceptDifference,
-  onAccept,
   onTotalTouched,
 }: {
   bill: Bill;
   patch: (changes: Partial<Bill>) => void;
   members: Member[];
   validation: ReturnType<typeof validateBill>;
-  acceptDifference: boolean;
-  onAccept: () => void;
   onTotalTouched: () => void;
 }) {
   const { computation } = validation;
@@ -1571,11 +1770,63 @@ function StepReview({
   return (
     <div>
       {treaterName && (
-        <p className="mb-4 border-l-2 border-accent bg-accent-soft px-3 py-2 text-[13px]">
+        <p className="note mb-4">
           {treaterName}เลี้ยงบิลนี้ทั้งใบ ยอดของคนอื่นจึงเป็น 0
         </p>
       )}
 
+      <div>
+        <StatedTotalField
+          bill={bill}
+          patch={patch}
+          computedTotal={computation.audit.computedTotal}
+          onTotalTouched={onTotalTouched}
+        />
+      </div>
+
+      {/* แถบสถานะการตรวจสอบยอด */}
+      <div role="status" className={`mt-3 ${validation.canSave ? 'note' : 'note-warn'}`}>
+        {validation.canSave ? (
+          <p>
+            <span className="font-medium text-settled">
+              {bill.acceptedAmount !== undefined && computation.audit.difference !== 0
+                ? `ยอมรับส่วนต่าง ${formatMoney(computation.audit.difference, bill.currency)} ไว้แล้ว`
+                : 'ยอดตรงกับบิลแล้ว'}
+            </span>
+            {computation.status === 'rounded' && computation.audit.roundingAppliedTo && (
+              <span className="mt-0.5 block text-2xs text-ink-soft">
+                ปรับเศษ {formatMoney(computation.audit.difference, bill.currency)} ให้{' '}
+                {nameOf(computation.audit.roundingAppliedTo)}
+              </span>
+            )}
+          </p>
+        ) : (
+          <>
+            <ul className="space-y-1">
+              {validation.errors.map((issue, index) => (
+                <li key={index} className="text-[14px]">
+                  {issue.message}
+                </li>
+              ))}
+            </ul>
+            {mismatch && (
+              <button type="button" className="btn-quiet mt-3 w-full" onClick={() =>
+                  patch({
+                    acceptedDifference: true,
+                    acceptedAmount: mismatch.detail?.difference ?? 0,
+                  })
+                }
+              >
+                ยอมรับส่วนต่าง{' '}
+                {formatMoney(Math.abs(mismatch.detail?.difference ?? 0), bill.currency)}
+              </button>
+            )}
+          </>
+        )}
+      </div>
+
+
+      <h2 className="mt-6 text-[16px] font-semibold">แต่ละคนรับผิดชอบ</h2>
       <ul>
         {Object.keys(shares)
           .sort((a, b) => (nameOf(a) < nameOf(b) ? -1 : 1))
@@ -1609,23 +1860,14 @@ function StepReview({
         </li>
       </ul>
 
-      <div className="mt-6">
-        <StatedTotalField
-          bill={bill}
-          patch={patch}
-          computedTotal={computation.audit.computedTotal}
-          onTotalTouched={onTotalTouched}
-        />
-      </div>
-
       <details className="mt-6">
-        <summary className="tap cursor-pointer text-[13px] text-accent">ตัวเลขมาจากไหน</summary>
+        <summary className="link cursor-pointer">ตัวเลขมาจากไหน</summary>
         <ul className="mt-2">
           {computation.audit.steps.map((auditStep, index) => (
             <li key={`${auditStep.key}-${index}`} className="flex items-baseline justify-between py-1">
               <span className="text-[13px] text-ink-soft">
                 {auditStep.label}
-                {auditStep.note && <span className="block text-2xs text-ink-faint">{auditStep.note}</span>}
+                {auditStep.note && <span className="block text-2xs text-ink-soft">{auditStep.note}</span>}
               </span>
               <Amount
                 value={auditStep.amount}
@@ -1637,41 +1879,6 @@ function StepReview({
           ))}
         </ul>
       </details>
-
-      {/* แถบสถานะการตรวจสอบยอด */}
-      <div
-        className={`mt-6 border-l-2 px-3 py-2.5 ${
-          validation.canSave ? 'border-settled bg-[#F4F7EE]' : 'border-owed bg-accent-soft'
-        }`}
-      >
-        {validation.canSave ? (
-          <p className="text-[13px] text-settled">
-            ยอดตรงกับบิลแล้ว {formatMoney(bill.statedTotal, bill.currency)}
-            {computation.status === 'rounded' && computation.audit.roundingAppliedTo && (
-              <span className="mt-0.5 block text-2xs text-ink-soft">
-                ปรับเศษ {formatMoney(computation.audit.difference, bill.currency)} ให้{' '}
-                {nameOf(computation.audit.roundingAppliedTo)}
-              </span>
-            )}
-          </p>
-        ) : (
-          <>
-            <ul className="space-y-1">
-              {validation.errors.map((issue, index) => (
-                <li key={index} className="text-[13px] text-owed">
-                  {issue.message}
-                </li>
-              ))}
-            </ul>
-            {mismatch && !acceptDifference && (
-              <button type="button" className="btn-quiet mt-3 w-full" onClick={onAccept}>
-                ยอมรับส่วนต่าง{' '}
-                {formatMoney(Math.abs(mismatch.detail?.difference ?? 0), bill.currency)}
-              </button>
-            )}
-          </>
-        )}
-      </div>
 
       {validation.warnings.length > 0 && (
         <ul className="mt-3 space-y-1">

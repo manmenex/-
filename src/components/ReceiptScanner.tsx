@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
-import { Sheet } from './Sheet';
-import { PhotoPicker } from './PhotoAttach';
-import { CropBox } from './CropBox';
-import { FULL_CROP, isFullCrop, type CropRect } from '../lib/crop';
 import { formatMoney } from '../core/currency';
+import type { Adjustment, Bill, LineItem, Member } from '../core/types';
+import { canUseCamera } from '../lib/camera';
+import { FULL_CROP, isFullCrop, type CropRect } from '../lib/crop';
+import { compressImage, suggestCrop } from '../lib/image';
+import { MIN_CONFIDENCE, withNumberRole, type NumberRole, type ParsedReceipt } from '../lib/receipt';
 import { newId } from '../store/ids';
 import { loadPhoto, savePhoto } from '../store/photos';
-import { compressImage, suggestCrop } from '../lib/image';
-import { MIN_CONFIDENCE, type ParsedReceipt } from '../lib/receipt';
-import type { Adjustment, Bill, LineItem, Member } from '../core/types';
+import { CameraView } from './CameraView';
+import { CropBox } from './CropBox';
+import { Icon } from './Icon';
+import { PhotoPicker } from './PhotoAttach';
+import { Sheet } from './Sheet';
 
 /**
  * ReceiptScanner — แกะชื่อร้านและรายการจากรูปใบเสร็จ
@@ -22,112 +25,137 @@ export function ReceiptScanner({
   members,
   patch,
   onTotalTouched,
-  prominent = false,
-  onApplied,
 }: {
   bill: Bill;
   members: Member[];
   patch: (changes: Partial<Bill>) => void;
   onTotalTouched: () => void;
-  /** ยังไม่มีรายการในบิล ปุ่มนี้คือสิ่งที่ควรกดต่อ ทำให้เด่นขึ้น */
-  prominent?: boolean;
-/**
-   * เรียกหลังใส่ของที่สแกนได้ลงบิลแล้ว
-   *
-   * หน้าหัวบิลใช้ตัวนี้พาไปหน้ารายการต่อให้เลย จะได้เห็นของที่เพิ่งอ่านมาทันที
-   * ต้องเรียกตอน "หลัง" ใส่ลงบิล ไม่ใช่ตอนเปิดแผ่น เพราะถ้าสลับหน้าตอนเปิด
-   * ตัวที่ถือแผ่นสแกนอยู่จะถูกถอดออกจากหน้าจอ แผ่นก็หายไปทั้งแผ่น
-   */
-  onApplied?: () => void;
 }) {
   const photoIds = bill.photoIds ?? [];
   const [open, setOpen] = useState(false);
+  const [camera, setCamera] = useState(false);
   const [picked, setPicked] = useState(photoIds[0]);
-  const [state, setState] = useState<'idle' | 'working' | 'done'>('idle');
+  const [working, setWorking] = useState(false);
   const [parsed, setParsed] = useState<ParsedReceipt | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [skipped, setSkipped] = useState<Set<number>>(new Set());
   const [useName, setUseName] = useState(true);
+  /** อ่านซ้ำแล้วต่อท้าย ทุกจานจะซ้ำสองเท่า จึงแทนที่เป็นค่าตั้งต้น */
+  const [replace, setReplace] = useState(true);
   const [useFees, setUseFees] = useState(true);
   const [crop, setCrop] = useState<CropRect>(FULL_CROP);
-  const [autoCropped, setAutoCropped] = useState(false);
   const [cropping, setCropping] = useState(false);
-  const cameraRef = useRef<HTMLInputElement>(null);
   const [adding, setAdding] = useState(false);
+  const nativeRef = useRef<HTMLInputElement>(null);
+  const libraryRef = useRef<HTMLInputElement>(null);
+  /** นับรอบการอ่าน ผลของรูปเก่าที่เพิ่งเสร็จต้องไม่มาทับรูปที่เพิ่งเลือก */
+  const run = useRef(0);
+  const latestPhotos = useRef(photoIds);
+  latestPhotos.current = photoIds;
 
-  useEffect(() => {
-    if (photoIds.length > 0 && !photoIds.includes(picked)) setPicked(photoIds[0]);
-  }, [photoIds, picked]);
+  useEffect(
+    () => () => {
+      run.current += 1;
+    },
+    [],
+  );
 
-  const reset = () => {
-    setParsed(null);
-    setState('idle');
-    setError(null);
-    setSkipped(new Set());
-  };
-
-  const resetForPhoto = () => {
-    reset();
-    setCrop(FULL_CROP);
-    setAutoCropped(false);
-  };
-
-  /**
-   * เปิดแผ่นแล้วหาขอบกระดาษให้เลย แล้วตั้งกรอบรอไว้
-   *
-   * การครอบคือสิ่งที่ทำให้อ่านแม่นขึ้นมากที่สุด วัดจากใบจริง: ทั้งรูปได้ความมั่นใจ 51
-   * อ่านถูก 3 จาก 5 รายการ ครอบเฉพาะกระดาษได้ 88 และถูกครบ 5 จาก 5
-   * แต่ไม่ครอบเงียบๆ กรอบจะโผล่ให้เห็นและลากแก้ได้ เผื่อหาผิด
-   */
-  useEffect(() => {
-    if (!open || !picked) return;
-    let alive = true;
-    void (async () => {
-      try {
-        const blob = await loadPhoto(picked);
-        const suggested = blob ? await suggestCrop(blob) : null;
-        if (!alive || !suggested) return;
-        setCrop(suggested);
-        setAutoCropped(true);
-      } catch {
-        // หาขอบไม่ได้ก็อ่านทั้งรูปตามเดิม ไม่ใช่เรื่องที่ต้องไปกวนผู้ใช้
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [open, picked]);
-
-  const scan = async () => {
-    setState('working');
+  const scan = async (photoId: string, area: CropRect) => {
+    const mine = ++run.current;
+    setWorking(true);
     setError(null);
     setParsed(null);
     try {
-      const { readReceipt, releaseOcr } = await import('../lib/ocr');
-      const blob = await loadPhoto(picked);
-      const found = blob ? await readReceipt(blob, crop) : null;
-      await releaseOcr();
+      const { readReceipt } = await import('../lib/ocr');
+      const blob = await loadPhoto(photoId);
+      if (!blob) throw new Error('missing');
+      const found = await readReceipt(blob, area);
+      if (mine !== run.current) return;
       setParsed(found);
-      setState('done');
+      // ชื่อที่พิมพ์เองไว้แล้ว ห้ามทับโดยไม่ถาม
+      setUseName(!bill.title.trim());
       /**
        * ติ๊กให้ล่วงหน้าเฉพาะตอนที่รายการบวกกันแล้วตรงกับยอดบนใบเสร็จพอดี
        * ไม่ตรง = อ่านตกหรืออ่านเกินแน่ๆ ห้ามชวนให้กดยืนยันรัวๆ
        * หลักเดียวกับที่บิลบล็อกการบันทึกเมื่อยอดไม่ตรง แทนที่จะปัดเศษกลบ
        */
-      const all = found?.items.map((_, index) => index) ?? [];
-      const trusted = Boolean(found?.reconciled) && (found?.confidence ?? 0) >= MIN_CONFIDENCE;
-      setSkipped(trusted ? new Set() : new Set(all));
-      if (!found || found.items.length === 0) {
-        setError('แกะรายการจากรูปนี้ไม่ออก ลองถ่ายให้ตรงและสว่างขึ้น หรือพิมพ์เอง');
+      const trusted = found.reconciled && found.confidence >= MIN_CONFIDENCE;
+      setSkipped(trusted ? new Set() : new Set(found.items.map((_, index) => index)));
+      if (found.items.length === 0) {
+        setError('แกะรายการจากรูปนี้ไม่ออก ลองถ่ายใหม่ให้บิลเต็มกรอบ หรือพิมพ์เอง');
       }
     } catch (cause) {
-      setState('idle');
+      if (mine !== run.current) return;
+      const message = cause instanceof Error ? cause.message : '';
       setError(
-        cause instanceof Error && /fetch|network|load/i.test(cause.message)
-          ? 'โหลดตัวอ่านไม่สำเร็จ — ครั้งแรกต้องต่อเน็ตก่อน หลังจากนั้นใช้ออฟไลน์ได้'
-          : 'อ่านรูปไม่สำเร็จ ลองใหม่อีกครั้งหรือพิมพ์เอง',
+        message === 'missing'
+          ? 'ไม่พบรูปนี้ในเครื่องแล้ว ลองถ่ายใหม่'
+          : /fetch|network|load/i.test(message)
+            ? 'โหลดตัวอ่านไม่สำเร็จ — ครั้งแรกต้องต่อเน็ตก่อน หลังจากนั้นใช้ออฟไลน์ได้'
+            : 'อ่านรูปไม่สำเร็จ ลองใหม่อีกครั้งหรือพิมพ์เอง',
       );
+    } finally {
+      if (mine === run.current) setWorking(false);
     }
+  };
+
+  /**
+   * เปิดแผ่น หาขอบกระดาษ แล้วอ่านต่อให้เลย คนถ่ายบิลมาก็เพื่อให้อ่าน
+   *
+   * การครอบคือสิ่งที่ทำให้อ่านแม่นขึ้นมากที่สุด วัดจากใบจริง: ทั้งรูปได้ความมั่นใจ 51
+   * อ่านถูก 3 จาก 5 รายการ ครอบเฉพาะกระดาษได้ 88 และถูกครบ 5 จาก 5
+   * กรอบที่หาให้เปิดดูและลากแก้ได้ เผื่อหาผิด
+   */
+  const start = async (photoId: string) => {
+    const mine = ++run.current;
+    setPicked(photoId);
+    setCrop(FULL_CROP);
+    setParsed(null);
+    setError(null);
+    setCropping(false);
+    setWorking(true);
+    setOpen(true);
+    let area = FULL_CROP;
+    try {
+      const blob = await loadPhoto(photoId);
+      area = (blob && (await suggestCrop(blob))) ?? FULL_CROP;
+    } catch {
+      // หาขอบไม่ได้ก็อ่านทั้งรูปตามเดิม ไม่ใช่เรื่องที่ต้องไปกวนผู้ใช้
+    }
+    if (mine !== run.current) return;
+    setCrop(area);
+    await scan(photoId, area);
+  };
+
+  const close = () => {
+    run.current += 1;
+    setWorking(false);
+    setOpen(false);
+  };
+
+  const accept = async (file: Blob | undefined) => {
+    if (!file) return;
+    setCamera(false);
+    setAdding(true);
+    setError(null);
+    try {
+      const { blob } = await compressImage(file);
+      const id = await savePhoto(blob);
+      patch({ photoIds: [...latestPhotos.current, id] });
+      void start(id);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'บันทึกรูปไม่สำเร็จ');
+    } finally {
+      setAdding(false);
+      if (nativeRef.current) nativeRef.current.value = '';
+      if (libraryRef.current) libraryRef.current.value = '';
+    }
+  };
+
+  const shoot = () => {
+    setError(null);
+    if (canUseCamera()) setCamera(true);
+    else nativeRef.current?.click();
   };
 
   const chosen = (parsed?.items ?? []).filter((_, index) => !skipped.has(index));
@@ -147,7 +175,7 @@ export function ReceiptScanner({
         quantity: entry.quantity,
         split: { mode: 'equal', memberIds },
       }));
-      changes.items = [...bill.items, ...added];
+      changes.items = replace ? added : [...bill.items, ...added];
     }
 
     if (useFees) {
@@ -155,7 +183,7 @@ export function ReceiptScanner({
       // คิดเปอร์เซ็นต์ใหม่เองอาจได้เศษไม่ตรงกับที่ร้านคิด
       if (parsed.discount) changes.discount = amountAdjustment(parsed.discount);
       if (parsed.serviceCharge) changes.serviceCharge = amountAdjustment(parsed.serviceCharge);
-      if (parsed.vat) changes.vat = amountAdjustment(parsed.vat);
+      if (parsed.vat) changes.vat = amountAdjustment(parsed.vat, parsed.vatIncluded);
     }
 
     /**
@@ -169,114 +197,90 @@ export function ReceiptScanner({
     }
 
     patch(changes);
-    setOpen(false);
-    reset();
-    onApplied?.();
-  };
-
-  /**
-   * ยังไม่มีรูปในบิล ให้ปุ่มนี้เปิดกล้องเองเลย
-   * ของเดิมปุ่มสแกนโผล่เฉพาะตอนมีรูปแล้ว คนที่ยังไม่เคยแนบรูปจึงไม่เคยเห็นว่าสแกนได้
-   */
-  const takePhoto = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    setAdding(true);
-    try {
-      const { blob } = await compressImage(files[0]);
-      const id = await savePhoto(blob);
-      patch({ photoIds: [...photoIds, id] });
-      setPicked(id);
-      resetForPhoto();
-      setCropping(false);
-      setOpen(true);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'บันทึกรูปไม่สำเร็จ');
-    } finally {
-      setAdding(false);
-      if (cameraRef.current) cameraRef.current.value = '';
-    }
+    close();
   };
 
   const hasPhoto = photoIds.length > 0;
+  const money = (amount: number) => formatMoney(amount, bill.currency);
 
   return (
     <>
       <input
-        ref={cameraRef}
+        ref={nativeRef}
         type="file"
         accept="image/*"
         capture="environment"
         className="hidden"
         aria-hidden
         tabIndex={-1}
-        onChange={(event) => takePhoto(event.target.files)}
+        onChange={(event) => accept(event.target.files?.[0])}
+      />
+      <input
+        ref={libraryRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        aria-hidden
+        tabIndex={-1}
+        data-testid="scan-library"
+        onChange={(event) => accept(event.target.files?.[0])}
       />
 
       <button
         type="button"
-        className={`tap flex w-full items-center gap-3 border px-3 py-3 text-left transition-colors active:bg-paper-sunk ${
-          prominent ? 'border-accent' : 'border-rule'
+        className={`flex w-full items-center gap-3 rounded-2xl px-4 py-3.5 text-left transition active:scale-[0.99] ${
+          bill.items.length === 0 ? 'bg-accent text-on-accent' : 'bg-accent-soft text-accent'
         }`}
         disabled={adding}
-        onClick={() => {
-          if (!hasPhoto) {
-            cameraRef.current?.click();
-            return;
-          }
-          setOpen(true);
-          resetForPhoto();
-          setCropping(false);
-        }}
+        onClick={() => (hasPhoto ? void start(photoIds[photoIds.length - 1]) : shoot())}
       >
-        <svg
-          className={prominent ? 'shrink-0 text-accent' : 'shrink-0 text-ink-soft'}
-          width="22"
-          height="22"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.6"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden
-        >
-          <path d="M5 3h14v18l-2.3-1.6-2.4 1.6-2.3-1.6-2.4 1.6L7 19.4 5 21z" />
-          <path d="M8.5 8h7M8.5 12h7M8.5 16h4" />
-        </svg>
+        <Icon name="camera" size={26} />
         <span className="min-w-0 flex-1">
-          <span className="block text-[15px] font-medium text-ink">สแกนรายการจากรูปบิล</span>
-          <span className="block text-[12px] leading-snug text-ink-soft">
-            {adding
-              ? 'กำลังบันทึกรูป…'
-              : hasPhoto
-                ? 'อ่านชื่อกับราคาจากใบเสร็จให้ ไม่ต้องพิมพ์เอง'
-                : 'ถ่ายรูปใบเสร็จ แล้วอ่านชื่อกับราคาให้ ไม่ต้องพิมพ์เอง'}
+          <span className="block text-[16px] font-semibold">
+            {adding ? 'กำลังเตรียมรูป…' : hasPhoto ? 'อ่านรายการจากรูปบิล' : 'สแกนบิล'}
           </span>
+          <span className="block text-[13px]">อ่านชื่อ จำนวน และราคาให้ ไม่ต้องพิมพ์เอง</span>
         </span>
-        <span className="shrink-0 text-[18px] leading-none text-ink-faint" aria-hidden>
-          ›
-        </span>
+        <Icon name="next" />
       </button>
+      {error && !open && (
+        <p role="alert" className="note-warn mt-2">
+          {error}
+        </p>
+      )}
 
-      <Sheet open={open} title="สแกนรายการจากใบเสร็จ" onClose={() => setOpen(false)}>
-        <PhotoPicker
-          ids={photoIds}
-          selected={picked}
-          onSelect={(id) => {
-            setPicked(id);
-            resetForPhoto();
+      {camera && (
+        <CameraView
+          onShot={(photo) => void accept(photo)}
+          onClose={() => setCamera(false)}
+          onUseNative={() => {
+            setCamera(false);
+            nativeRef.current?.click();
+          }}
+          onUseLibrary={() => {
+            setCamera(false);
+            libraryRef.current?.click();
           }}
         />
+      )}
 
-        <div className="mt-2 flex items-baseline justify-between">
+      <Sheet open={open} title="อ่านจากรูปบิล" onClose={close}>
+        <PhotoPicker ids={photoIds} selected={picked} onSelect={(id) => void start(id)} />
+
+        <div className="flex flex-wrap gap-x-4">
+          <button type="button" className="link" onClick={() => setCropping((current) => !current)}>
+            {cropping ? 'ซ่อนรูป' : isFullCrop(crop) ? 'ดูรูปและเลือกบริเวณ' : 'ดูกรอบที่ใช้อ่าน'}
+          </button>
           <button
             type="button"
-            className="tap text-[13px] text-accent"
-            onClick={() => setCropping((current) => !current)}
+            className="link"
+            onClick={() => {
+              close();
+              shoot();
+            }}
           >
-            {cropping ? 'ซ่อนกรอบ' : 'เลือกเฉพาะบางส่วนของรูป'}
+            ถ่ายใหม่
           </button>
-          {!isFullCrop(crop) && <span className="text-2xs text-ink-soft">เลือกไว้บางส่วน</span>}
         </div>
 
         {cropping && (
@@ -285,80 +289,108 @@ export function ReceiptScanner({
               photoId={picked}
               rect={crop}
               onChange={(next) => {
+                run.current += 1;
+                setWorking(false);
                 setCrop(next);
-                reset();
+                setParsed(null);
               }}
             />
-            <p className="mt-1 text-2xs text-ink-faint">
-              {autoCropped
-          ? 'ตั้งกรอบตามขอบกระดาษให้แล้ว ลากแก้ได้ถ้าไม่ตรง'
-          : 'ครอบเอาเฉพาะตารางรายการ ตัดหัวบิลกับตราประทับออก จะอ่านแม่นขึ้น'}
-            </p>
+            <p className="mt-1 text-2xs text-ink-soft">ลากมุมให้เหลือเฉพาะตัวบิล แล้วกดอ่านอีกครั้ง</p>
           </>
         )}
 
-        <button
-          type="button"
-          className="btn-primary mt-3 w-full"
-          disabled={state === 'working'}
-          onClick={scan}
-        >
-          {state === 'working' ? 'กำลังอ่านใบเสร็จ…' : parsed ? 'อ่านใหม่' : 'อ่านใบเสร็จ'}
-        </button>
-        {state === 'working' && (
-          <p className="mt-1 text-2xs text-ink-faint">
-            ครั้งแรกต้องโหลดตัวอ่านภาษาไทยก่อน และถ้ายอดยังบวกไม่ตรง
-            จะลองอ่านด้วยวิธีอื่นให้อีกสองสามรอบ
+        {working ? (
+          <div role="status" className="note mt-2 flex items-center gap-3">
+            <span className="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+            <span>
+              กำลังอ่านบิล…
+              <span className="block text-2xs text-ink-soft">
+                ครั้งแรกโหลดตัวอ่านภาษาไทยก่อน ถ้ายอดยังไม่ลงตัวจะลองอ่านอีกหลายแบบให้
+              </span>
+            </span>
+          </div>
+        ) : (
+          !parsed && (
+            <button type="button" className="btn-primary mt-2 w-full" onClick={() => void scan(picked, crop)}>
+              อ่านอีกครั้ง
+            </button>
+          )
+        )}
+        {error && (
+          <p role="alert" className="note-warn mt-2">
+            {error}
           </p>
         )}
-        {error && <p className="mt-2 text-2xs text-owed">{error}</p>}
 
-        {parsed && (
-          <div className="mt-5">
+        {parsed && parsed.items.length > 0 && (
+          <ScanStatus parsed={parsed} />
+        )}
+
+        {parsed && (parsed.items.length > 0 || parsed.total !== undefined) && (
+          <div className="mt-4">
+            {parsed.numberColumn && (
+              <NumberRoleSwitch
+                role={parsed.numberColumn.role}
+                values={parsed.numberColumn.values}
+                onChange={(role) => setParsed(withNumberRole(parsed, role))}
+              />
+            )}
+
             {parsed.shopName && (
-              <label className="flex items-center gap-2 border-b border-rule py-2.5">
+              <label className="flex min-h-touch items-center gap-3 border-b border-rule py-2">
                 <input
                   type="checkbox"
+                  className="h-5 w-5 accent-accent"
                   checked={useName}
                   onChange={(event) => setUseName(event.target.checked)}
                 />
                 <span className="min-w-0 flex-1 truncate text-[15px]">{parsed.shopName}</span>
-                <span className="text-2xs text-ink-faint">ใช้เป็นชื่อบิล</span>
+                <span className="text-2xs text-ink-soft">ใช้เป็นชื่อบิล</span>
               </label>
             )}
 
             {parsed.items.length > 0 && (
               <>
-                <p className="mt-4 text-2xs uppercase tracking-wide text-ink-soft">
-                  รายการที่อ่านได้ {parsed.items.length} รายการ
-                </p>
-                <ul className="mt-1">
+                <div className="mt-3 flex items-center justify-between">
+                  <p className="label">อ่านได้ {parsed.items.length} รายการ</p>
+                  <button
+                    type="button"
+                    className="link"
+                    onClick={() =>
+                      setSkipped(
+                        chosen.length === parsed.items.length
+                          ? new Set(parsed.items.map((_, index) => index))
+                          : new Set(),
+                      )
+                    }
+                  >
+                    {chosen.length === parsed.items.length ? 'เอาออกทั้งหมด' : 'เลือกทั้งหมด'}
+                  </button>
+                </div>
+                <ul>
                   {parsed.items.map((entry, index) => (
                     <li key={index}>
-                      <label className="flex items-center gap-2 border-b border-rule py-2.5">
+                      <label className="flex min-h-touch items-center gap-3 border-b border-rule py-2.5">
                         <input
                           type="checkbox"
+                          className="h-5 w-5 accent-accent"
                           checked={!skipped.has(index)}
                           onChange={(event) => {
-                            setSkipped((current) => {
-                              const next = new Set(current);
-                              if (event.target.checked) next.delete(index);
-                              else next.add(index);
-                              return next;
-                            });
+                            const next = new Set(skipped);
+                            if (event.target.checked) next.delete(index);
+                            else next.add(index);
+                            setSkipped(next);
                           }}
                         />
                         <span className="min-w-0 flex-1">
-                          <span className="block truncate text-[15px]">{entry.name}</span>
+                          <span className="block break-words text-[15px]">{entry.name}</span>
                           {entry.quantity > 1 && (
-                            <span className="text-2xs text-ink-faint">
-                              {entry.quantity} ชิ้น × {formatMoney(entry.unitPrice, bill.currency)}
+                            <span className="text-2xs text-ink-soft">
+                              {entry.quantity} ชิ้น × {money(entry.unitPrice)}
                             </span>
                           )}
                         </span>
-                        <span className="tnum text-[15px]">
-                          {formatMoney(entry.lineTotal, bill.currency)}
-                        </span>
+                        <span className="tnum text-[15px] font-medium">{money(entry.lineTotal)}</span>
                       </label>
                     </li>
                   ))}
@@ -367,21 +399,21 @@ export function ReceiptScanner({
             )}
 
             {(parsed.discount || parsed.serviceCharge || parsed.vat) && (
-              <label className="mt-4 flex items-start gap-2 border-b border-rule py-2.5">
+              <label className="flex min-h-touch items-center gap-3 border-b border-rule py-2.5">
                 <input
                   type="checkbox"
-                  className="mt-1"
+                  className="h-5 w-5 accent-accent"
                   checked={useFees}
                   onChange={(event) => setUseFees(event.target.checked)}
                 />
-                <span className="flex-1 text-[13px]">
-                  ใส่ค่าธรรมเนียมตามใบเสร็จ
-                  <span className="mt-0.5 block text-2xs text-ink-soft">
+                <span className="flex-1 text-[15px]">
+                  ใส่ค่าธรรมเนียมตามบิล
+                  <span className="block text-2xs text-ink-soft">
                     {[
-                      parsed.discount && `ส่วนลด ${formatMoney(parsed.discount, bill.currency)}`,
-                      parsed.serviceCharge &&
-                        `ค่าบริการ ${formatMoney(parsed.serviceCharge, bill.currency)}`,
-                      parsed.vat && `VAT ${formatMoney(parsed.vat, bill.currency)}`,
+                      parsed.discount && `ส่วนลด ${money(parsed.discount)}`,
+                      parsed.serviceCharge && `ค่าบริการ ${money(parsed.serviceCharge)}`,
+                      parsed.vat &&
+                        `VAT ${money(parsed.vat)}${parsed.vatIncluded ? ' (รวมในราคาแล้ว)' : ''}`,
                     ]
                       .filter(Boolean)
                       .join(' · ')}
@@ -390,74 +422,52 @@ export function ReceiptScanner({
               </label>
             )}
 
-            {parsed.total !== undefined && (
-              <p className="rule-dashed mt-3 flex items-baseline justify-between pt-2">
-                <span className="text-[13px] text-ink-soft">ยอดสุทธิบนใบเสร็จ</span>
-                <span className="tnum text-[17px] font-semibold">
-                  {formatMoney(parsed.total, bill.currency)}
-                </span>
-              </p>
-            )}
+            <div className="mt-3 space-y-1">
+              {chosen.length > 0 && (
+                <p className="flex items-baseline justify-between text-[14px]">
+                  <span className="text-ink-soft">รวมรายการที่เลือก</span>
+                  <span className="tnum">
+                    {money(chosen.reduce((total, entry) => total + entry.lineTotal, 0))}
+                  </span>
+                </p>
+              )}
+              {parsed.total !== undefined && (
+                <p className="flex items-baseline justify-between">
+                  <span className="text-[14px] text-ink-soft">ยอดสุทธิที่อ่านได้</span>
+                  <span className="tnum text-[20px] font-semibold">{money(parsed.total)}</span>
+                </p>
+              )}
+            </div>
 
-            {parsed.confidence < MIN_CONFIDENCE && (
-              <div className="mt-3 border-l-2 border-owed bg-accent-soft px-3 py-2 text-[13px] text-owed">
-                รูปนี้อ่านได้ไม่ชัดพอ ตัวเลขที่เห็นอาจไม่ใช่ของจริงเลย
-                <span className="mt-1 block text-2xs text-ink-soft">
-                  ถ่ายใหม่ให้ตัวใบเสร็จเต็มจอ วางแบนๆ ไม่เอียง แสงสม่ำเสมอไม่มีเงาทับ
-                  แล้วค่อยสแกนอีกที จะได้ผลต่างกันมาก
-                </span>
+            {bill.items.length > 0 && chosen.length > 0 && (
+              <div className="mt-4">
+                <p className="label">บิลนี้มี {bill.items.length} รายการอยู่แล้ว</p>
+                <div className="mt-1.5 flex gap-2">
+                  {[true, false].map((mode) => (
+                    <button
+                      key={String(mode)}
+                      type="button"
+                      aria-pressed={replace === mode}
+                      className={`chip ${replace === mode ? 'chip-on' : ''}`}
+                      onClick={() => setReplace(mode)}
+                    >
+                      {mode ? 'แทนที่ของเดิม' : 'เพิ่มต่อท้าย'}
+                    </button>
+                  ))}
+                </div>
               </div>
-            )}
-
-            {parsed.items.length > 0 && parsed.confidence >= MIN_CONFIDENCE && (
-              <div
-                className={`mt-3 border-l-2 px-3 py-2 text-[13px] ${
-                  parsed.reconciled
-                    ? 'border-settled bg-[#F4F7EE] text-settled'
-                    : 'border-owed bg-accent-soft text-owed'
-                }`}
-              >
-                {parsed.reconciled ? (
-                  <>
-                    รายการบวกกันแล้วตรงกับยอดบนใบเสร็จพอดี
-                    <span className="mt-0.5 block text-2xs text-ink-soft">
-                      แปลว่าอ่านครบ ไม่ตกบรรทัดไหน
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    รายการบวกกันแล้วไม่ตรงกับยอดบนใบเสร็จ
-                    <span className="mt-0.5 block text-2xs text-ink-soft">
-                      อ่านตกหรืออ่านเกินไปบางบรรทัด จึงยังไม่ติ๊กให้
-                      ตรวจทีละรายการแล้วติ๊กเองเฉพาะอันที่ตรงกับใบจริง
-                    </span>
-                  </>
-                )}
-              </div>
-            )}
-
-            {chosen.length > 0 && (
-              <p className="mt-3 flex items-baseline justify-between text-[13px]">
-                <span className="text-ink-soft">รวมรายการที่ติ๊กไว้</span>
-                <span className="tnum font-medium">
-                  {formatMoney(
-                    chosen.reduce((total, entry) => total + entry.lineTotal, 0),
-                    bill.currency,
-                  )}
-                </span>
-              </p>
             )}
 
             <button
               type="button"
-              className="btn-primary mt-5 w-full"
+              className="btn-primary mt-4 w-full"
               disabled={chosen.length === 0 && !parsed.total}
               onClick={apply}
             >
               ใส่ลงบิล{chosen.length > 0 ? ` ${chosen.length} รายการ` : ''}
             </button>
-            <p className="mt-2 text-2xs text-ink-faint">
-              ตัวอ่านอัตโนมัติพลาดได้ ใส่แล้วเทียบกับใบเสร็จจริงอีกรอบก่อนบันทึก
+            <p className="mt-2 text-center text-2xs text-ink-soft">
+              ตัวอ่านพลาดได้ เทียบยอดสุทธิกับบิลจริงก่อนบันทึก
             </p>
           </div>
         )}
@@ -466,6 +476,67 @@ export function ReceiptScanner({
   );
 }
 
-function amountAdjustment(value: number): Adjustment {
-  return { mode: 'amount', value, included: false };
+function ScanStatus({ parsed }: { parsed: ParsedReceipt }) {
+  if (parsed.confidence < MIN_CONFIDENCE) {
+    return (
+      <p className="note-warn mt-2">
+        รูปนี้อ่านได้ไม่ชัด ตัวเลขอาจไม่ใช่ของจริง
+        <span className="block text-2xs">ถ่ายใหม่ให้บิลเต็มกรอบ วางแบน ไม่มีเงาทับ จะต่างกันมาก</span>
+      </p>
+    );
+  }
+  if (parsed.reconciled) {
+    return (
+      <p className="note mt-2 flex items-start gap-2">
+        <Icon name="check" className="text-settled" />
+        <span>รายการบวกกันตรงกับยอดที่อ่านได้</span>
+      </p>
+    );
+  }
+  return (
+    <p className="note-warn mt-2">
+      รายการบวกกันไม่ตรงกับยอดบนบิล จึงยังไม่เลือกให้
+      <span className="block text-2xs">ติ๊กเฉพาะรายการที่ตรงกับใบจริง แล้วเพิ่มที่ขาดเองได้</span>
+    </p>
+  );
+}
+
+/** เลขหน้ารายการแปลได้สองอย่าง แอปตัดสินให้ก่อน แต่ต้องแก้ได้ในแตะเดียว */
+function NumberRoleSwitch({
+  role,
+  values,
+  onChange,
+}: {
+  role: NumberRole;
+  values: (number | null)[];
+  onChange: (role: NumberRole) => void;
+}) {
+  const sample = values
+    .filter((value) => value !== null)
+    .slice(0, 5)
+    .join(', ');
+  return (
+    <fieldset>
+      <legend className="label">เลขในคอลัมน์นี้ ({sample}…) คืออะไร</legend>
+      <div className="mt-1.5 grid grid-cols-2 gap-1 rounded-xl bg-paper-sunk p-1">
+        {(['quantity', 'sequence'] as const).map((entry) => (
+          <button
+            key={entry}
+            type="button"
+            aria-pressed={role === entry}
+            className={`min-h-touch rounded-lg text-[14px] ${
+              role === entry ? 'bg-paper font-semibold text-accent shadow-sm' : 'text-ink-soft'
+            }`}
+            onClick={() => onChange(entry)}
+          >
+            {entry === 'quantity' ? 'จำนวนที่สั่ง' : 'ลำดับที่'}
+          </button>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
+function amountAdjustment(value: number, included = false): Adjustment {
+  return { mode: 'amount', value, included };
 }

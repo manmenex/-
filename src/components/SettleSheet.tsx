@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { PhotoAttach } from './PhotoAttach';
 import { ScanAmount } from './ScanAmount';
 import { Sheet } from './Sheet';
+import { showToast } from './Toast';
 import { MoneyInput, TextField } from './Inputs';
 import { Amount } from './Amount';
 import { formatBaht } from '../core/money';
@@ -80,6 +81,9 @@ export function SettleSheet({
       amount: pair.amount,
     });
   }
+  const reversed = [...outstanding.settlementPlan, ...outstanding.netByPair].some(
+    (entry) => entry.from === toMemberId && entry.to === fromMemberId,
+  );
   const fullAmount = planned?.amount ?? pair?.amount ?? 0;
 
   const issues =
@@ -106,6 +110,7 @@ export function SettleSheet({
         slipPhotoId: slipIds[0],
       });
     }
+    showToast(mode === 'waiver' ? 'บันทึกการยกเว้นแล้ว' : 'บันทึกการโอนแล้ว');
     onClose();
   };
 
@@ -115,13 +120,14 @@ export function SettleSheet({
       title={mode === 'waiver' ? 'ยกเว้นไม่ต้องคืน' : 'บันทึกการโอน'}
       onClose={onClose}
     >
-      <div className="mb-5 grid grid-cols-2 border border-rule">
+      <div className="mb-5 grid grid-cols-2 gap-1 rounded-xl bg-paper-sunk p-1">
         {(['settlement', 'waiver'] as const).map((entry) => (
           <button
             key={entry}
             type="button"
-            className={`tap px-2 text-[13px] ${
-              mode === entry ? 'bg-ink text-paper' : 'bg-paper text-ink-soft'
+            aria-pressed={mode === entry}
+            className={`min-h-touch rounded-lg text-[14px] ${
+              mode === entry ? 'bg-paper font-semibold text-accent shadow-sm' : 'text-ink-soft'
             }`}
             onClick={() => setMode(entry)}
           >
@@ -131,19 +137,19 @@ export function SettleSheet({
       </div>
 
       <div className="grid grid-cols-2 gap-3">
-        <MemberSelect label="จาก" members={members} value={fromMemberId} onChange={setFrom} />
+        <MemberSelect label="จาก" members={members} value={fromMemberId} onChange={(id) => { setFrom(id); if (id === toMemberId) setTo(''); }} />
         <MemberSelect label="ถึง" members={members} value={toMemberId} onChange={setTo} exclude={fromMemberId} />
       </div>
 
       <div className="mt-4">
         <div className="flex flex-wrap items-baseline justify-between gap-x-3">
-          <span className="text-2xs uppercase tracking-wide text-ink-soft">จำนวนเงิน</span>
+          <span className="label">จำนวนเงิน</span>
           <span className="flex flex-wrap gap-3">
             {quickFills.map((quick) => (
               <button
                 key={quick.label}
                 type="button"
-                className="tap text-[13px] text-accent"
+                className="link"
                 onClick={() => setAmount(quick.amount)}
               >
                 {quick.label}
@@ -151,7 +157,7 @@ export function SettleSheet({
             ))}
           </span>
         </div>
-        <MoneyInput value={amount} onChange={setAmount} ariaLabel="จำนวนเงิน" className="text-xl" />
+        <MoneyInput value={amount} onChange={setAmount} ariaLabel="จำนวนเงิน" className="text-xl font-semibold" />
         {amount !== null && fullAmount > 0 && amount < fullAmount && (
           <p className="mt-1 text-2xs text-ink-soft">
             ชำระบางส่วน — จะเหลือค้างอีก <Amount value={fullAmount - amount} size="sm" tone="owed" />
@@ -165,15 +171,14 @@ export function SettleSheet({
             <TextField label="วันที่" value={date} onChange={setDate} type="date" />
           </div>
 
-          <p className="mt-5 text-2xs uppercase tracking-wide text-ink-soft">ช่องทาง</p>
+          <p className="mt-5 label">ช่องทาง</p>
           <div className="mt-2 flex flex-wrap gap-2">
             {METHODS.map((entry) => (
               <button
                 key={entry}
                 type="button"
-                className={`tap border px-3 text-[13px] ${
-                  method === entry ? 'border-ink bg-ink text-paper' : 'border-rule text-ink-soft'
-                }`}
+                aria-pressed={method === entry}
+                className={`chip ${method === entry ? 'chip-on' : ''}`}
                 onClick={() => setMethod(entry)}
               >
                 {METHOD_LABEL[entry]}
@@ -205,6 +210,34 @@ export function SettleSheet({
         />
       </div>
 
+      {fromMemberId && toMemberId && fullAmount === 0 && (
+        <div className="note-warn mt-4">
+          {nameOf(fromMemberId)} ไม่ได้ติดเงิน {nameOf(toMemberId)} ถ้าบันทึก ยอดค้างจะเพิ่มขึ้นแทนที่จะลด
+          {reversed && (
+            <button
+              type="button"
+              className="link"
+              onClick={() => {
+                setFrom(toMemberId);
+                setTo(fromMemberId);
+              }}
+            >
+              สลับเป็น {nameOf(toMemberId)} โอนให้ {nameOf(fromMemberId)}
+            </button>
+          )}
+        </div>
+      )}
+      {amount !== null && fullAmount > 0 && amount > fullAmount && (
+        <p className="note-warn mt-4">
+          มากกว่ายอดที่ค้าง {formatBaht(amount - fullAmount)} บาท ถ้าบันทึก อีกฝ่ายจะกลายเป็นคนติดแทน
+        </p>
+      )}
+      {issues.map((issue) => (
+        <p key={issue.message} className="note-warn mt-4">
+          {issue.message}
+        </p>
+      ))}
+
       {fromMemberId && toMemberId && amount ? (
         <p className="mt-5 rule-dashed pt-3 text-[13px] text-ink-soft">
           {mode === 'waiver'
@@ -235,7 +268,7 @@ function MemberSelect({
 }) {
   return (
     <label className="block">
-      <span className="text-2xs uppercase tracking-wide text-ink-soft">{label}</span>
+      <span className="label mb-1 block">{label}</span>
       <select className="field" value={value} onChange={(event) => onChange(event.target.value)}>
         <option value="">เลือกคน</option>
         {members

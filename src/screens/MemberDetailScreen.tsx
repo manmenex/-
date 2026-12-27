@@ -3,7 +3,9 @@ import { Link, Navigate, useParams } from 'react-router-dom';
 import { Amount, balanceTone } from '../components/Amount';
 import { AppBar } from '../components/AppBar';
 import { Avatar } from '../components/Avatar';
+import { Icon } from '../components/Icon';
 import { SettleSheet, type SettlePrefill } from '../components/SettleSheet';
+import { showToast } from '../components/Toast';
 import { formatBaht } from '../core/money';
 import { PhotoLightbox } from '../components/PhotoAttach';
 import { METHOD_LABEL, formatDate } from '../lib/format';
@@ -30,8 +32,13 @@ export function MemberDetailScreen() {
   const summary = outstanding.perMember.find((entry) => entry.memberId === memberId);
   const balance = summary?.balance ?? 0;
 
-  const owes = outstanding.netByPair.filter((pair) => pair.from === memberId);
-  const owed = outstanding.netByPair.filter((pair) => pair.to === memberId);
+  /**
+   * ใช้แผนโอนชุดเดียวกับหน้าทริป ไม่ใช่ยอดรายคู่
+   * สองหน้าบอกคนละยอด เพื่อนแต่ละคนจะโอนตามคนละแผน
+   */
+  const pairs = balance === 0 ? [] : outstanding.settlementPlan;
+  const owes = pairs.filter((pair) => pair.from === memberId);
+  const owed = pairs.filter((pair) => pair.to === memberId);
 
   const relatedBills = outstanding.bills.filter(
     (entry) =>
@@ -49,14 +56,15 @@ export function MemberDetailScreen() {
   ];
 
   return (
-    <div className="min-h-dvh pb-28">
+    <div className="min-h-dvh pb-32">
       <AppBar title={member.name} back={`/trip/${tripId}`} />
 
-      <section className="px-5 pt-6">
+      <div className="space-y-3 px-4 pt-1">
+      <section className="card p-4">
         <div className="flex items-center gap-3">
           <Avatar member={member} size={44} />
           <div>
-            <p className="text-2xs uppercase tracking-wide text-ink-soft">
+            <p className="label">
               {balance > 0 ? 'ควรได้คืน' : balance < 0 ? 'ต้องจ่าย' : 'สถานะ'}
             </p>
             {balance === 0 ? (
@@ -87,24 +95,24 @@ export function MemberDetailScreen() {
         </div>
       </section>
 
-      <section className="mt-7 px-5">
-        <p className="text-2xs uppercase tracking-wide text-ink-soft">แยกตามคู่</p>
+      <section className="card p-4">
+        <h2 className="text-[16px] font-semibold">ต้องโอนกับใคร</h2>
         {owes.length === 0 && owed.length === 0 ? (
-          <p className="py-5 text-sm text-ink-soft">ไม่มีหนี้ค้างกับใคร</p>
+          <p className="py-5 text-sm text-ink-soft">ไม่ต้องโอนหรือรอรับเงินจากใคร</p>
         ) : (
           <ul className="mt-1">
             {owes.map((pair) => (
               <li key={`owe-${pair.to}`}>
                 <button
                   type="button"
-                  className="flex w-full items-baseline justify-between border-b border-rule py-2.5 text-left active:bg-paper-sunk"
+                  className="flex w-full min-h-touch items-center justify-between border-b border-rule py-2.5 text-left active:bg-paper-sunk"
                   onClick={() => {
                     setPrefill({ fromMemberId: memberId, toMemberId: pair.to, amount: pair.amount });
                     setSheetOpen(true);
                   }}
                 >
                   <span className="text-[15px]">
-                    ติด <span className="font-medium">{nameOf(pair.to)}</span>
+                    โอนให้ <span className="font-medium">{nameOf(pair.to)}</span>
                   </span>
                   <Amount value={pair.amount} size="md" tone="owed" />
                 </button>
@@ -114,14 +122,14 @@ export function MemberDetailScreen() {
               <li key={`owed-${pair.from}`}>
                 <button
                   type="button"
-                  className="flex w-full items-baseline justify-between border-b border-rule py-2.5 text-left active:bg-paper-sunk"
+                  className="flex w-full min-h-touch items-center justify-between border-b border-rule py-2.5 text-left active:bg-paper-sunk"
                   onClick={() => {
                     setPrefill({ fromMemberId: pair.from, toMemberId: memberId, amount: pair.amount });
                     setSheetOpen(true);
                   }}
                 >
                   <span className="text-[15px]">
-                    <span className="font-medium">{nameOf(pair.from)}</span> ติดอยู่
+                    <span className="font-medium">{nameOf(pair.from)}</span> โอนมาให้
                   </span>
                   <Amount value={pair.amount} size="md" tone="settled" />
                 </button>
@@ -131,8 +139,8 @@ export function MemberDetailScreen() {
         )}
       </section>
 
-      <section className="mt-7 px-5">
-        <p className="text-2xs uppercase tracking-wide text-ink-soft">บิลที่เกี่ยวข้อง</p>
+      <section className="card p-4">
+        <h2 className="text-[16px] font-semibold">บิลที่เกี่ยวข้อง</h2>
         {relatedBills.length === 0 ? (
           <p className="py-5 text-sm text-ink-soft">ยังไม่มีบิลที่เกี่ยวกับคนนี้</p>
         ) : (
@@ -159,20 +167,20 @@ export function MemberDetailScreen() {
         )}
       </section>
 
-      <section className="mt-7 px-5">
-        <p className="text-2xs uppercase tracking-wide text-ink-soft">ประวัติการคืนเงิน</p>
+      <section className="card p-4">
+        <h2 className="text-[16px] font-semibold">ประวัติการคืนเงิน</h2>
         {history.length === 0 ? (
           <p className="py-5 text-sm text-ink-soft">ยังไม่มีการคืนเงิน</p>
         ) : (
           <ul className="mt-1">
             {history.map(({ kind, entry }) => (
-              <li key={entry.id} className="flex items-baseline gap-3 border-b border-rule py-2.5">
+              <li key={entry.id} className="flex items-center gap-3 border-b border-rule py-2.5">
                 {kind === 'settlement' && entry.slipPhotoId && (
                   <PhotoLightbox id={entry.slipPhotoId} label="ดูสลิป" />
                 )}
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-[15px]">
-                    {nameOf(entry.fromMemberId)} → {nameOf(entry.toMemberId)}
+                    {nameOf(entry.fromMemberId)} โอนให้ {nameOf(entry.toMemberId)}
                   </span>
                   <span className="text-2xs text-ink-soft">
                     {kind === 'waiver'
@@ -185,15 +193,27 @@ export function MemberDetailScreen() {
                 <Amount value={entry.amount} size="md" tone={kind === 'waiver' ? 'muted' : 'settled'} />
                 <button
                   type="button"
-                  className="tap -mr-2 w-8 text-ink-faint"
+                  className="tap -mr-3 flex items-center justify-center text-ink-soft"
                   aria-label="ลบรายการนี้"
-                  onClick={() =>
-                    kind === 'waiver'
-                      ? useTripStore.getState().deleteWaiver(entry.id)
-                      : useTripStore.getState().deleteSettlement(entry.id)
-                  }
+                  onClick={() => {
+                    // เป็นหลักฐานเรื่องเงิน แตะพลาดต้องเอาคืนได้
+                    const store = useTripStore.getState();
+                    if (kind === 'waiver') {
+                      store.deleteWaiver(entry.id);
+                      showToast('ลบการยกเว้นแล้ว', {
+                        label: 'เลิกทำ',
+                        run: () => store.restoreWaiver(entry),
+                      });
+                    } else {
+                      store.deleteSettlement(entry.id);
+                      showToast('ลบการโอนแล้ว', {
+                        label: 'เลิกทำ',
+                        run: () => store.restoreSettlement(entry),
+                      });
+                    }
+                  }}
                 >
-                  ×
+                  <Icon name="close" size={18} />
                 </button>
               </li>
             ))}
@@ -201,12 +221,15 @@ export function MemberDetailScreen() {
         )}
       </section>
 
-      <div className="dock fixed inset-x-0 z-30 mx-auto max-w-[430px] border-t border-rule bg-paper/95 px-3 pt-3 backdrop-blur">
+      </div>
+
+      <div className="dock fixed inset-x-0 z-30 mx-auto max-w-[430px] border-t border-rule bg-paper px-4 pt-3">
         <button
           type="button"
           className="btn-primary w-full"
           onClick={() => {
-            setPrefill({ fromMemberId: memberId });
+            // คนที่ต้องได้คืน กดแล้วคือบันทึกว่ามีคนโอนมาให้ ไม่ใช่เขาโอนออก
+            setPrefill(balance > 0 ? { toMemberId: memberId } : { fromMemberId: memberId });
             setSheetOpen(true);
           }}
         >

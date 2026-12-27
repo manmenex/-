@@ -1,16 +1,18 @@
 import { useMemo, useState } from 'react';
-import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
+import { Navigate, useNavigate, useParams } from 'react-router-dom';
 import { Amount } from '../components/Amount';
-import { AppBar } from '../components/AppBar';
+import { AppBar, BarButton } from '../components/AppBar';
 import { Avatar } from '../components/Avatar';
 import { PhotoLightbox } from '../components/PhotoAttach';
 import { Sheet } from '../components/Sheet';
+import { showToast } from '../components/Toast';
 import { computeBillDebtsDetailed } from '../core/computeDebts';
 import { computeBillShares } from '../core/computeBill';
 import { formatBaht, sumShares } from '../core/money';
 import { HOME_CURRENCY, currencyOf, formatMoney } from '../core/currency';
 import { lineTotalOf } from '../core/splitItems';
 import type { LineItem, Member } from '../core/types';
+import { leaveLayers } from '../lib/backStack';
 import { CATEGORY_LABEL, formatDate } from '../lib/format';
 import { selectTripMembers, selectTripSettlements, useTripStore } from '../store/tripStore';
 
@@ -27,7 +29,9 @@ export function BillDetailScreen() {
   const computation = computeBillShares(bill, members);
   const code = bill.currency ?? HOME_CURRENCY;
   const foreign = code !== HOME_CURRENCY;
-  const detailed = computeBillDebtsDetailed(bill, computation.shares);
+  const detailed = computeBillDebtsDetailed(bill, computation.shares, {
+    homeTotal: computation.homeTotal,
+  });
   const nameOf = (id: string) => members.find((member) => member.id === id)?.name ?? id;
   const memberOf = (id: string) => members.find((member) => member.id === id);
   const tripHasSettlements = selectTripSettlements(state, tripId).length > 0;
@@ -36,7 +40,7 @@ export function BillDetailScreen() {
   const treatStep = computation.audit.steps.find((step) => step.key === 'treat');
 
   return (
-    <div className="min-h-dvh pb-28">
+    <div className="min-h-dvh pb-32">
       <AppBar
         title={bill.title}
         subtitle={
@@ -46,28 +50,24 @@ export function BillDetailScreen() {
         }
         back={`/trip/${tripId}`}
         action={
-          <Link
-            to={`/trip/${tripId}/bill/${bill.id}/edit`}
-            className="tap flex items-center px-3 text-[13px] text-accent"
-          >
-            แก้ไข
-          </Link>
+          <BarButton icon="trash" label="ลบบิลนี้" onClick={() => setConfirming(true)} />
         }
       />
 
+      <div className="space-y-3 px-4 pt-1">
       {treater && (
-        <p className="mx-5 mt-4 border-l-2 border-accent bg-accent-soft px-3 py-2 text-[13px]">
+        <p className="note">
           {treater.name}เลี้ยงบิลนี้ทั้งใบ คนอื่นไม่ต้องจ่าย
         </p>
       )}
 
-      <section className="px-5 pt-5">
-        <p className="text-2xs uppercase tracking-wide text-ink-soft">รายการ</p>
+      <section className="card p-4">
+        <h2 className="text-[16px] font-semibold">รายการ</h2>
         <ul className="mt-1">
           {bill.items.map((item) => (
             <li key={item.id} className="border-b border-rule py-2.5">
               <div className="flex items-baseline gap-2">
-                <span className="min-w-0 flex-1 truncate text-[15px]">
+                <span className="min-w-0 flex-1 break-words text-[15px]">
                   {item.name}
                   {item.quantity > 1 && <span className="text-ink-faint"> ×{item.quantity}</span>}
                 </span>
@@ -102,8 +102,8 @@ export function BillDetailScreen() {
       </section>
 
       {(bill.photoIds?.length ?? 0) > 0 && (
-        <section className="mt-6 px-5">
-          <p className="text-2xs uppercase tracking-wide text-ink-soft">รูปบิล</p>
+        <section className="card p-4">
+          <h2 className="text-[16px] font-semibold">รูปบิล</h2>
           <ul className="mt-2 flex flex-wrap gap-2">
             {bill.photoIds?.map((photoId) => (
               <li key={photoId}>
@@ -114,10 +114,10 @@ export function BillDetailScreen() {
         </section>
       )}
 
-      <section className="mt-6 px-5">
-        <p className="text-2xs uppercase tracking-wide text-ink-soft">
+      <section className="card p-4">
+        <h2 className="text-[16px] font-semibold">
           {treater ? 'ส่วนที่แต่ละคนรับผิดชอบ (หลังโดนเลี้ยง)' : 'ส่วนที่แต่ละคนรับผิดชอบ'}
-        </p>
+        </h2>
         <ul className="mt-1">
           {Object.keys(computation.shares)
             .sort((a, b) => (nameOf(a) < nameOf(b) ? -1 : 1))
@@ -127,7 +127,7 @@ export function BillDetailScreen() {
                 <span className="min-w-0 flex-1 truncate text-[15px]">
                   {nameOf(memberId)}
                   {treatStep && (treatStep.deltaByMember[memberId] ?? 0) < 0 && (
-                    <span className="block text-2xs text-ink-faint">
+                    <span className="block text-2xs text-ink-soft">
                       ปกติจะตก {formatMoney(-treatStep.deltaByMember[memberId], code)}
                     </span>
                   )}
@@ -152,7 +152,7 @@ export function BillDetailScreen() {
               </li>
             ))}
         </ul>
-        <p className="mt-1 flex items-baseline justify-between text-2xs text-ink-faint">
+        <p className="mt-1 flex items-baseline justify-between text-2xs text-ink-soft">
           <span>
             {foreign
               ? `ส่วนของตัวเอง (${currencyOf(code).name}) / คิดเป็นบาท`
@@ -163,8 +163,8 @@ export function BillDetailScreen() {
       </section>
 
       {detailed.debts.length > 0 && (
-        <section className="mt-6 px-5">
-          <p className="text-2xs uppercase tracking-wide text-ink-soft">บิลใบนี้ทำให้ใครติดใคร</p>
+        <section className="card p-4">
+          <h2 className="text-[16px] font-semibold">บิลใบนี้ทำให้ใครติดใคร</h2>
           <ul className="mt-1">
             {detailed.debts.map((debt, index) => (
               <li key={index} className="flex items-baseline justify-between border-b border-rule py-2.5">
@@ -179,24 +179,24 @@ export function BillDetailScreen() {
       )}
 
       {(computation.issues.length > 0 || detailed.issues.length > 0) && (
-        <section className="mx-5 mt-6 border-l-2 border-owed bg-accent-soft px-3 py-2">
+        <section className="note-warn">
           {[...computation.issues, ...detailed.issues].map((issue, index) => (
-            <p key={index} className="text-[13px] text-owed">
+            <p key={index}>
               {issue.message}
             </p>
           ))}
         </section>
       )}
 
-      {bill.note && <p className="mt-6 px-5 text-[13px] text-ink-soft">{bill.note}</p>}
-      {bill.refNumber && (
-        <p className="mt-1 px-5 text-2xs text-ink-faint">เลขที่บิล {bill.refNumber}</p>
+      {(bill.note || bill.refNumber) && (
+        <section className="card p-4 text-[14px]">
+          {bill.note && <p className="whitespace-pre-wrap break-words">{bill.note}</p>}
+          {bill.refNumber && <p className="break-words text-ink-soft">เลขที่บิล {bill.refNumber}</p>}
+        </section>
       )}
+      </div>
 
-      <div className="dock fixed inset-x-0 z-30 mx-auto flex max-w-[430px] gap-2 border-t border-rule bg-paper/95 px-3 pt-3 backdrop-blur">
-        <button type="button" className="btn-quiet flex-1 text-owed" onClick={() => setConfirming(true)}>
-          ลบบิลนี้
-        </button>
+      <div className="dock fixed inset-x-0 z-30 mx-auto flex max-w-[430px] gap-2 border-t border-rule bg-paper px-4 pt-3">
         <button
           type="button"
           className="btn-primary flex-1"
@@ -208,20 +208,21 @@ export function BillDetailScreen() {
 
       <Sheet open={confirming} title="ลบบิลนี้" onClose={() => setConfirming(false)}>
         <p className="text-[15px]">
-          ลบ "{bill.title}" ยอด {formatBaht(bill.statedTotal)} ออกจากทริป
+          ลบ "{bill.title}" ยอด {formatMoney(bill.statedTotal, code)} {currencyOf(code).name} ออกจากทริป
         </p>
         {tripHasSettlements && (
-          <p className="mt-3 border-l-2 border-owed bg-accent-soft px-3 py-2 text-[13px] text-owed">
+          <p className="note-warn mt-3">
             ทริปนี้มีการคืนเงินที่บันทึกไว้แล้ว การลบบิลจะทำให้ยอดค้างของหลายคนเปลี่ยน
             แต่ประวัติการคืนเงินจะยังอยู่ครบ
           </p>
         )}
         <button
           type="button"
-          className="btn-primary mt-5 w-full bg-owed"
+          className="btn-danger mt-5 w-full"
           onClick={() => {
             useTripStore.getState().deleteBill(bill.id);
-            navigate(`/trip/${tripId}`, { replace: true });
+            showToast('ลบบิลแล้ว');
+            leaveLayers(() => navigate(`/trip/${tripId}`, { replace: true }));
           }}
         >
           ลบบิล

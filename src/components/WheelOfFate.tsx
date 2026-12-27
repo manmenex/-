@@ -141,7 +141,7 @@ export function WheelOfFate({
             }}
           >
             {entries.length === 0 ? (
-              <circle cx={CENTER} cy={CENTER} r={RADIUS} fill="#EFEDE7" />
+              <circle cx={CENTER} cy={CENTER} r={RADIUS} className="fill-paper-sunk" />
             ) : (
               entries.map((entry, index) => (
                 <Segment
@@ -154,11 +154,11 @@ export function WheelOfFate({
               ))
             )}
           </g>
-          <circle cx={CENTER} cy={CENTER} r={22} fill="#FBFAF7" stroke="#D9D5CC" />
+          <circle cx={CENTER} cy={CENTER} r={22} className="fill-paper stroke-rule" />
           {/* เข็มชี้ปักอยู่ที่ 12 นาฬิกา ไม่หมุนไปกับกงล้อ */}
           <path
             d={`M ${CENTER - 11} 4 L ${CENTER + 11} 4 L ${CENTER} 30 Z`}
-            fill="#1A1A18"
+            className="fill-ink"
           />
         </svg>
         {entries.length === 0 && (
@@ -172,10 +172,10 @@ export function WheelOfFate({
         {spinning && <p className="text-[15px] text-ink-soft">กำลังหมุน…</p>}
         {!spinning && result && (
           <>
-            <p className="text-2xs uppercase tracking-wide text-ink-soft">โชคชะตาเลือกแล้ว</p>
+            <p className="label">โชคชะตาเลือกแล้ว</p>
             <p className="mt-0.5 text-[26px] font-semibold leading-tight">{result.winner.name}</p>
             {result.winner.guest && (
-              <p className="text-2xs text-ink-faint">คนนอกทริป — ต้องเพิ่มเข้าทริปก่อนถึงจะบันทึกบิลได้</p>
+              <p className="text-2xs text-ink-soft">คนนอกทริป — ต้องเพิ่มเข้าทริปก่อนถึงจะบันทึกบิลได้</p>
             )}
           </>
         )}
@@ -192,7 +192,7 @@ export function WheelOfFate({
 
       {!spinning && result && footer?.(result.winner)}
 
-      <p className="mt-6 text-2xs uppercase tracking-wide text-ink-soft">ใครอยู่บนกงล้อ</p>
+      <p className="mt-6 label">ใครอยู่บนกงล้อ</p>
       <ul className="mt-2">
         {members.map((member) => {
           const on = !excluded.has(member.id);
@@ -211,14 +211,14 @@ export function WheelOfFate({
                   className="h-3 w-3 shrink-0 rounded-full border"
                   style={{
                     background: on ? avatarColor(member.colorSeed) : 'transparent',
-                    borderColor: on ? avatarColor(member.colorSeed) : '#D9D5CC',
+                    borderColor: on ? avatarColor(member.colorSeed) : 'rgb(var(--ink-faint))',
                   }}
                 />
                 <span className={`flex-1 truncate text-[15px] ${on ? '' : 'text-ink-faint'}`}>
                   {member.name}
                 </span>
                 {treated > 0 && (
-                  <span className="text-2xs text-ink-faint">เลี้ยงไปแล้ว {treated} บิล</span>
+                  <span className="text-2xs text-ink-soft">เลี้ยงไปแล้ว {treated} บิล</span>
                 )}
               </button>
             </li>
@@ -228,7 +228,7 @@ export function WheelOfFate({
           <li key={guest.id} className="flex items-center gap-3 border-b border-rule py-2.5">
             <span aria-hidden className="h-3 w-3 shrink-0 rounded-full border border-dashed border-ink-faint" />
             <span className="flex-1 truncate text-[15px]">{guest.name}</span>
-            <span className="text-2xs text-ink-faint">คนนอกทริป</span>
+            <span className="text-2xs text-ink-soft">คนนอกทริป</span>
             <button
               type="button"
               className="tap px-2 text-[13px] text-ink-soft"
@@ -284,7 +284,7 @@ function Segment({
     count === 1 ? (
       <circle cx={CENTER} cy={CENTER} r={RADIUS} fill={color} />
     ) : (
-      <path d={wedge(index * segment, (index + 1) * segment)} fill={color} stroke="#FBFAF7" strokeWidth={1.5} />
+      <path d={wedge(index * segment, (index + 1) * segment)} fill={color} stroke="#FFFFFF" strokeWidth={1.5} />
     );
 
   /**
@@ -307,7 +307,7 @@ function Segment({
           y={CENTER}
           textAnchor="end"
           dominantBaseline="middle"
-          fill="#FBFAF7"
+          fill="#FFFFFF"
           fontSize={count > 8 ? 11 : 13}
           fontWeight={500}
         >

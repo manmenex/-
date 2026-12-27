@@ -1,9 +1,12 @@
 import { useMemo, useState } from 'react';
 import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
 import { Amount, balanceTone } from '../components/Amount';
-import { AppBar } from '../components/AppBar';
+import { AppBar, BarButton } from '../components/AppBar';
 import { Avatar } from '../components/Avatar';
+import { CategoryIcon, Icon } from '../components/Icon';
 import { SettleSheet, type SettlePrefill } from '../components/SettleSheet';
+import { Sheet } from '../components/Sheet';
+import { showToast } from '../components/Toast';
 import { formatBaht } from '../core/money';
 import { HOME_CURRENCY, currencyOf, formatMoney, isUsableRate } from '../core/currency';
 import type { Category } from '../core/types';
@@ -28,8 +31,7 @@ export function TripDashboardScreen() {
   const [filter, setFilter] = useState<Filter>('all');
   const [prefill, setPrefill] = useState<SettlePrefill | undefined>();
   const [sheetOpen, setSheetOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [linkState, setLinkState] = useState<'idle' | 'working' | 'copied' | 'long' | 'failed'>('idle');
+  const [sharing, setSharing] = useState(false);
 
   const trip = state.trips[tripId];
   const members = useMemo(() => selectTripMembers(state, tripId), [state, tripId]);
@@ -59,290 +61,250 @@ export function TripDashboardScreen() {
 
   const plan = outstanding.settlementPlan;
 
+  const rate = trip.defaultCurrency ? trip.rates?.[trip.defaultCurrency] : undefined;
+  const filters: Filter[] = [
+    'all',
+    ...(problemBillIds.size > 0 ? (['problem'] as Filter[]) : []),
+    // หมวดที่ไม่มีบิลเลย กดไปก็ว่างเปล่า ไม่ต้องโผล่มาให้เลือก
+    ...(Object.keys(CATEGORY_LABEL) as Category[]).filter((category) =>
+      bills.some((bill) => bill.category === category),
+    ),
+  ];
+
   return (
-    <div className="min-h-dvh pb-28">
+    <div className="min-h-dvh pb-32">
       <AppBar
         title={trip.name}
         subtitle={`${members.length} คน · ${bills.length} บิล`}
         back="/"
         action={
-          <Link
-            to={`/trip/${tripId}/settings`}
-            className="tap flex items-center px-3 text-[13px] text-ink-soft"
-          >
-            ตั้งค่า
-          </Link>
+          <span className="flex">
+            <BarButton icon="share" label="แชร์ทริป" onClick={() => setSharing(true)} />
+            <BarButton
+              icon="settings"
+              label="ตั้งค่าทริป"
+              onClick={() => navigate(`/trip/${tripId}/settings`)}
+            />
+          </span>
         }
       />
 
-      {/* a) ยอดที่ต้องทำอะไรสักอย่าง */}
-      <section className="px-5 pb-6 pt-6">
-        {plan.length === 0 ? (
-          <div>
-            <p className="text-[26px] font-semibold leading-tight text-settled">เคลียร์ครบแล้ว</p>
-            <p className="mt-1 text-sm text-ink-soft">
-              {bills.length === 0 ? 'ยังไม่มีบิลในทริปนี้ เพิ่มบิลแรกเลย' : 'ตอนนี้ไม่มีใครติดใคร'}
-            </p>
-          </div>
-        ) : (
-          <div>
-            <p className="text-[17px] font-semibold">
-              เคลียร์ทริปนี้ด้วยการโอน {plan.length} ครั้ง
-            </p>
-            <ul className="mt-4">
-              {plan.map((transfer) => (
-                <li key={`${transfer.from}-${transfer.to}`}>
-                  <button
-                    type="button"
-                    className="flex w-full items-center gap-3 border-b border-rule py-3 text-left active:bg-paper-sunk"
-                    onClick={() => {
-                      setPrefill({
-                        fromMemberId: transfer.from,
-                        toMemberId: transfer.to,
-                        amount: transfer.amount,
-                      });
-                      setSheetOpen(true);
-                    }}
-                  >
-                    <span className="flex items-center gap-1.5">
-                      {memberOf(transfer.from) && <Avatar member={memberOf(transfer.from)!} size={26} />}
-                      <span className="text-ink-faint">→</span>
-                      {memberOf(transfer.to) && <Avatar member={memberOf(transfer.to)!} size={26} />}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-[15px]">
-                      {nameOf(transfer.from)} <span className="text-ink-faint">โอนให้</span>{' '}
-                      {nameOf(transfer.to)}
-                    </span>
-                    <Amount value={transfer.amount} size="lg" tone="owed" />
-                  </button>
-                </li>
+      <div className="space-y-3 px-4 pt-1">
+        {/* a) ยอดที่ต้องทำอะไรสักอย่าง */}
+        <section className="card p-4">
+          {plan.length === 0 ? (
+            <div className="flex items-center gap-3 py-1">
+              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
+                <Icon name={bills.length === 0 ? 'receipt' : 'check'} size={24} />
+              </span>
+              <div>
+                <p className="text-[19px] font-semibold">
+                  {bills.length === 0
+                    ? 'ยังไม่มีบิล'
+                    : problemBillIds.size > 0
+                      ? 'ยังสรุปไม่ได้'
+                      : 'เคลียร์ครบแล้ว'}
+                </p>
+                <p className="text-[14px] text-ink-soft">
+                  {bills.length === 0
+                    ? 'เพิ่มบิลแรก แล้วแอปจะคิดให้ว่าใครต้องโอนใคร'
+                    : problemBillIds.size > 0
+                      ? 'มีบิลที่ยอดไม่ตรง ต้องแก้ก่อน'
+                      : 'ตอนนี้ไม่มีใครติดใคร'}
+                </p>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-end justify-between">
+                <div>
+                  <p className="label">ยังต้องโอนกัน</p>
+                  <Amount value={outstanding.totals.outstanding} size="xl" />
+                </div>
+                <p className="text-[14px] text-ink-soft">โอน {plan.length} ครั้งจบ</p>
+              </div>
+              <ul className="mt-3 space-y-2">
+                {plan.map((transfer) => (
+                  <li key={`${transfer.from}-${transfer.to}`}>
+                    <button
+                      type="button"
+                      className="flex min-h-[3.5rem] w-full items-center gap-2 rounded-xl bg-paper-sunk px-3 py-2 text-left active:bg-rule"
+                      onClick={() => {
+                        setPrefill({
+                          fromMemberId: transfer.from,
+                          toMemberId: transfer.to,
+                          amount: transfer.amount,
+                        });
+                        setSheetOpen(true);
+                      }}
+                    >
+                      <span className="min-w-0 flex-1 text-[15px]">
+                        <span className="font-medium">{nameOf(transfer.from)}</span>
+                        <span className="text-ink-soft"> โอนให้ </span>
+                        <span className="font-medium">{nameOf(transfer.to)}</span>
+                      </span>
+                      <Amount value={transfer.amount} size="lg" tone="owed" />
+                      <Icon name="next" size={18} className="text-ink-soft" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              <p className="mt-2 text-2xs text-ink-soft">แตะรายการเมื่อโอนแล้ว เพื่อบันทึก</p>
+            </>
+          )}
+        </section>
+
+        {outstanding.problems.length > 0 && (
+          <section className="note-warn">
+            <p className="font-semibold">บิลที่ยอดยังไม่ตรง ยังไม่ถูกนับ</p>
+            <ul className="mt-1 space-y-1">
+              {outstanding.problems.map((problem) => (
+                <li key={problem}>{problem}</li>
               ))}
             </ul>
-            <p className="mt-2 text-2xs text-ink-faint">แตะแถวเพื่อบันทึกว่าโอนแล้ว</p>
-          </div>
+          </section>
         )}
-      </section>
 
-      {/* อัตราแลกเปลี่ยนของทริป — โผล่เฉพาะทริปที่ใช้สกุลอื่น */}
-      {trip.defaultCurrency && trip.defaultCurrency !== HOME_CURRENCY && (
-        <Link
-          to={`/trip/${tripId}/rate`}
-          className="rule-solid flex items-baseline justify-between px-5 py-3 active:bg-paper-sunk"
-        >
-          <span className="text-[13px] text-ink-soft">
-            อัตราแลกเปลี่ยน · {currencyOf(trip.defaultCurrency).name}
-          </span>
-          <span className="tnum text-[13px]">
-            {isUsableRate(trip.rates?.[trip.defaultCurrency]) ? (
-              <>
-                {formatMoney(trip.rates![trip.defaultCurrency].from, trip.defaultCurrency)} ={' '}
-                {formatMoney(trip.rates![trip.defaultCurrency].to)} บาท
-                <span className="text-ink-faint"> →</span>
-              </>
-            ) : (
-              <span className="text-owed">ยังไม่ได้ตั้งอัตรา →</span>
-            )}
-          </span>
-        </Link>
-      )}
+        {/* b) รายการบิล — สิ่งที่คนเปิดมาดูบ่อยสุดรองจากยอดโอน */}
+        {bills.length > 0 && (
+          <section className="card pt-4">
+            <div className="flex items-baseline justify-between px-4">
+              <h2 className="text-[16px] font-semibold">บิล</h2>
+              <p className="text-[14px] text-ink-soft">
+                ใช้ไป <Amount value={outstanding.totals.tripTotal} className="font-semibold text-ink" /> บาท
+              </p>
+            </div>
 
-      {/* เครื่องมือเสริม */}
-      {members.length > 0 && (
-        <div className="px-5 pb-5">
-          <Link to={`/trip/${tripId}/wheel`} className="tap inline-flex items-center text-[13px] text-accent">
-            กงล้อแห่งโชคชะตา — สุ่มคนเลี้ยง
-          </Link>
-        </div>
-      )}
-
-      {/* b) ตัวเลขภาพรวม */}
-      <section className="rule-solid grid grid-cols-4 gap-2 px-5 py-3">
-        <Stat label="ใช้ไป" value={outstanding.totals.tripTotal} />
-        <Stat label="ต้องได้คืน" value={outstanding.totals.toCollect} />
-        <Stat label="คืนแล้ว" value={outstanding.totals.settledTotal} tone="settled" />
-        <Stat label="ยังค้าง" value={outstanding.totals.outstanding} tone="owed" />
-      </section>
-
-      {/* c) สถานะรายคน */}
-      <section className="rule-solid px-5 pt-4">
-        <h2 className="text-2xs uppercase tracking-wide text-ink-soft">สถานะรายคน</h2>
-        <div className="mt-1 flex items-baseline justify-between text-2xs text-ink-faint">
-          <span>ชื่อ</span>
-          <span className="tnum flex gap-4">
-            <span className="w-20 text-right">จ่ายให้ร้าน</span>
-            <span className="w-20 text-right">ส่วนของตัวเอง</span>
-            <span className="w-20 text-right">สุทธิ</span>
-          </span>
-        </div>
-        <ul className="mt-1">
-          {outstanding.perMember.map((summary) => {
-            const member = memberOf(summary.memberId);
-            if (!member) return null;
-            return (
-              <li key={summary.memberId}>
-                <Link
-                  to={`/trip/${tripId}/member/${summary.memberId}`}
-                  className="flex items-center gap-2 border-b border-rule py-2.5 active:bg-paper-sunk"
-                >
-                  <Avatar member={member} size={28} />
-                  <span className="min-w-0 flex-1 truncate text-[15px]">{member.name}</span>
-                  <span className="flex gap-4">
-                    <Amount value={summary.paid} size="sm" tone="muted" className="w-20 text-right" />
-                    <Amount value={summary.share} size="sm" tone="muted" className="w-20 text-right" />
-                    <Amount
-                      value={summary.balance}
-                      size="md"
-                      sign
-                      tone={balanceTone(summary.balance)}
-                      className="w-20 text-right font-medium"
-                    />
-                  </span>
-                </Link>
-              </li>
-            );
-          })}
-        </ul>
-        <p className="py-2 text-2xs text-ink-faint">
-          + คือควรได้คืน · − คือต้องจ่าย · ค่าใช้จ่ายรวมทริปไม่เท่ากับยอดที่ต้องได้รับคืน
-          เพราะผู้จ่ายมีส่วนของตัวเองอยู่ด้วย
-        </p>
-      </section>
-
-      {outstanding.problems.length > 0 && (
-        <section className="mx-5 my-3 border-l-2 border-owed bg-accent-soft px-3 py-2">
-          <p className="text-[13px] font-medium text-owed">บิลที่ยอดยังไม่ตรง ยังไม่ถูกนับ</p>
-          <ul className="mt-1 space-y-1 text-2xs text-ink-soft">
-            {outstanding.problems.map((problem) => (
-              <li key={problem}>{problem}</li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      {/* d) รายการบิล */}
-      <section className="rule-solid px-5 pt-4">
-        <div className="flex items-baseline justify-between">
-          <h2 className="text-2xs uppercase tracking-wide text-ink-soft">บิลทั้งหมด</h2>
-          <span className="flex gap-3">
-            <button
-              type="button"
-              className="tap text-[13px] text-accent"
-              onClick={async () => {
-                const ok = await copyToClipboard(buildShareText(trip.name, members, outstanding));
-                setCopied(ok);
-                window.setTimeout(() => setCopied(false), 2000);
-              }}
-            >
-              {copied ? 'คัดลอกแล้ว' : 'คัดลอกสรุป'}
-            </button>
-            <button
-              type="button"
-              className="tap text-[13px] text-accent"
-              onClick={async () => {
-                setLinkState('working');
-                try {
-                  // ฝังข้อมูลทั้งทริปไว้ในลิงก์เอง เพื่อนกดแล้วเห็นเลย ไม่ต้องมี server
-                  const token = await encodeShare({
-                    trips: [trip],
-                    members,
-                    bills,
-                    settlements: selectTripSettlements(state, tripId),
-                    waivers: selectTripWaivers(state, tripId),
-                  });
-                  const url = shareUrl(token);
-                  const ok = await copyToClipboard(url);
-                  if (!ok) setLinkState('failed');
-                  else setLinkState(url.length > SHARE_LENGTH_WARNING ? 'long' : 'copied');
-                } catch {
-                  setLinkState('failed');
-                }
-                window.setTimeout(() => setLinkState('idle'), 4000);
-              }}
-            >
-              {linkState === 'working'
-                ? 'กำลังทำลิงก์…'
-                : linkState === 'copied'
-                  ? 'คัดลอกลิงก์แล้ว'
-                  : linkState === 'long'
-                    ? 'คัดลอกแล้ว (ลิงก์ยาว)'
-                    : linkState === 'failed'
-                      ? 'ทำลิงก์ไม่สำเร็จ'
-                      : 'แชร์ลิงก์'}
-            </button>
-          </span>
-        </div>
-
-        <div className="-mx-5 mt-2 flex gap-2 overflow-x-auto px-5 pb-1">
-          {([
-            'all',
-            ...(problemBillIds.size > 0 ? (['problem'] as Filter[]) : []),
-            ...(Object.keys(CATEGORY_LABEL) as Category[]),
-          ] as Filter[]).map((entry) => (
-            <button
-              key={entry}
-              type="button"
-              className={`shrink-0 border px-3 py-1.5 text-[13px] ${
-                filter === entry ? 'border-ink bg-ink text-paper' : 'border-rule text-ink-soft'
-              }`}
-              onClick={() => setFilter(entry)}
-            >
-              {entry === 'all' ? 'ทั้งหมด' : entry === 'problem' ? 'ยอดไม่ตรง' : CATEGORY_LABEL[entry]}
-            </button>
-          ))}
-        </div>
-
-        {visibleBills.length === 0 ? (
-          <p className="py-8 text-center text-sm text-ink-soft">
-            {bills.length === 0 ? 'ยังไม่มีบิลในทริปนี้ เพิ่มบิลแรกเลย' : 'ไม่มีบิลในตัวกรองนี้'}
-          </p>
-        ) : (
-          <ul className="mt-1">
-            {visibleBills.map((bill) => {
-              const evaluation = outstanding.bills.find((entry) => entry.bill.id === bill.id);
-              const payerNames = bill.payers.map((payer) => nameOf(payer.memberId)).join(', ');
-              // นับเฉพาะคนที่มียอดต้องรับผิดชอบจริงในบิลใบนี้
-              const shareCount = evaluation
-                ? Object.values(evaluation.computation.shares).filter((amount) => amount > 0).length
-                : 0;
-              // ทุกคนจ่ายส่วนของตัวเองพอดี ไม่มีใครต้องคืนใครตั้งแต่แรก — เป็นจริงตลอด ไม่ขึ้นกับการโอนทีหลัง
-              const evenFromStart = evaluation && !evaluation.skipped && evaluation.debts.length === 0;
-              return (
-                <li key={bill.id}>
-                  <Link
-                    to={`/trip/${tripId}/bill/${bill.id}`}
-                    className="flex items-baseline gap-3 border-b border-rule py-3 active:bg-paper-sunk"
+            {filters.length > 2 && (
+              <div className="no-scrollbar mt-2 flex gap-2 overflow-x-auto px-4 pb-1">
+                {filters.map((entry) => (
+                  <button
+                    key={entry}
+                    type="button"
+                    aria-pressed={filter === entry}
+                    className={`chip ${filter === entry ? 'chip-on' : ''}`}
+                    onClick={() => setFilter(entry)}
                   >
+                    {entry === 'all' ? 'ทั้งหมด' : entry === 'problem' ? 'ยอดไม่ตรง' : CATEGORY_LABEL[entry]}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {visibleBills.length === 0 ? (
+              <p className="px-4 py-8 text-center text-[14px] text-ink-soft">ไม่มีบิลในตัวกรองนี้</p>
+            ) : (
+              <ul className="mt-1 pb-2">
+                {visibleBills.map((bill) => {
+                  const evaluation = outstanding.bills.find((entry) => entry.bill.id === bill.id);
+                  const payerNames = bill.payers.map((payer) => nameOf(payer.memberId)).join(', ');
+                  const foreign = Boolean(bill.currency && bill.currency !== HOME_CURRENCY);
+                  return (
+                    <li key={bill.id}>
+                      <Link
+                        to={`/trip/${tripId}/bill/${bill.id}`}
+                        className="flex min-h-[4rem] items-center gap-3 px-4 py-2 active:bg-paper-sunk"
+                      >
+                        <CategoryIcon category={bill.category} />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[15px] font-medium leading-relaxed">
+                            {bill.title}
+                          </span>
+                          <span className="block truncate text-2xs text-ink-soft">
+                            {formatDate(bill.date)} ·{' '}
+                            {bill.treatedBy
+                              ? `${nameOf(bill.treatedBy)}เลี้ยง`
+                              : `${payerNames || 'ยังไม่ระบุคน'}จ่าย`}
+                          </span>
+                        </span>
+                        <span className="text-right">
+                          <Amount value={bill.statedTotal} currency={bill.currency} className="font-medium" />
+                          <span className="block text-2xs text-ink-soft">
+                            {evaluation?.skipped ? (
+                              <span className="font-medium text-owed">ยอดไม่ตรง</span>
+                            ) : (
+                              foreign && `≈ ${formatMoney(evaluation?.computation.homeTotal ?? 0)} บาท`
+                            )}
+                          </span>
+                        </span>
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        )}
+
+        {/* c) สถานะรายคน */}
+        <section className="card pt-4">
+          <h2 className="px-4 text-[16px] font-semibold">แต่ละคน</h2>
+          <ul className="mt-1 pb-2">
+            {outstanding.perMember.map((summary) => {
+              const member = memberOf(summary.memberId);
+              if (!member) return null;
+              return (
+                <li key={summary.memberId}>
+                  <Link
+                    to={`/trip/${tripId}/member/${summary.memberId}`}
+                    className="flex min-h-[4rem] items-center gap-3 px-4 py-2 active:bg-paper-sunk"
+                  >
+                    <Avatar member={member} size={40} />
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[15px]">{bill.title}</span>
-                      <span className="mt-0.5 block truncate text-2xs text-ink-soft">
-                        {formatDate(bill.date)} · {CATEGORY_LABEL[bill.category]} · จ่ายโดย {payerNames || '—'}
+                      <span className="block truncate text-[15px] font-medium leading-relaxed">
+                        {member.name}
+                      </span>
+                      <span className="tnum block text-2xs text-ink-soft">
+                        จ่ายไป {formatBaht(summary.paid)} · ส่วนตัวเอง {formatBaht(summary.share)}
                       </span>
                     </span>
                     <span className="text-right">
-                      <Amount value={bill.statedTotal} size="md" />
-                      <span className="mt-0.5 block text-2xs">
-                        {evaluation?.skipped ? (
-                          <span className="text-owed">ยอดไม่ตรง</span>
-                        ) : evenFromStart ? (
-                          <span className="text-settled">จ่ายกันครบแล้ว</span>
-                        ) : bill.treatedBy ? (
-                          // "1 คนร่วมบิล" จะหลอกตา ทั้งโต๊ะร่วมบิล แค่คนเดียวเป็นคนจ่าย
-                          <span className="text-ink-faint">{nameOf(bill.treatedBy)}เลี้ยง</span>
-                        ) : (
-                          <span className="text-ink-faint">{shareCount} คนร่วมบิล</span>
-                        )}
-                      </span>
+                      {summary.balance === 0 ? (
+                        <span className="text-[14px] text-ink-soft">เคลียร์แล้ว</span>
+                      ) : (
+                        <>
+                          <span className="block text-2xs text-ink-soft">
+                            {summary.balance > 0 ? 'ได้คืน' : 'ต้องจ่าย'}
+                          </span>
+                          <Amount
+                            value={Math.abs(summary.balance)}
+                            tone={balanceTone(summary.balance)}
+                            className="font-semibold"
+                          />
+                        </>
+                      )}
                     </span>
                   </Link>
                 </li>
               );
             })}
           </ul>
-        )}
-      </section>
+        </section>
+
+        {/* d) เครื่องมือเสริม */}
+        <section className="grid grid-cols-2 gap-3">
+          <Link to={`/trip/${tripId}/wheel`} className="card flex min-h-[4.5rem] items-center gap-3 p-4">
+            <Icon name="wheel" size={26} className="text-accent" />
+            <span className="text-[14px] font-medium">สุ่มคนเลี้ยง</span>
+          </Link>
+          <Link to={`/trip/${tripId}/rate`} className="card flex min-h-[4.5rem] items-center gap-3 p-4">
+            <Icon name="exchange" size={26} className="text-accent" />
+            <span className="min-w-0 text-[14px] font-medium">
+              อัตราแลกเงิน
+              {trip.defaultCurrency && trip.defaultCurrency !== HOME_CURRENCY && (
+                <span className={`tnum block text-2xs font-normal ${isUsableRate(rate) ? 'text-ink-soft' : 'text-owed'}`}>
+                  {isUsableRate(rate)
+                    ? `${formatMoney(rate.from, trip.defaultCurrency)} ${currencyOf(trip.defaultCurrency).name} = ${formatMoney(rate.to)} บาท`
+                    : 'ยังไม่ได้ตั้ง'}
+                </span>
+              )}
+            </span>
+          </Link>
+        </section>
+      </div>
 
       {/* ปุ่มหลักอยู่ครึ่งล่างของจอ ใช้มือเดียวได้ */}
-      <div className="dock fixed inset-x-0 z-30 mx-auto flex max-w-[430px] gap-2 border-t border-rule bg-paper/95 px-3 pt-3 backdrop-blur">
+      <div className="dock fixed inset-x-0 z-30 mx-auto flex max-w-[430px] gap-2 border-t border-rule bg-paper px-4 pt-3">
         <button
           type="button"
           className="btn-quiet flex-1"
@@ -351,13 +313,15 @@ export function TripDashboardScreen() {
             setSheetOpen(true);
           }}
         >
-          บันทึกการโอน
+          <Icon name="transfer" />
+          บันทึกโอน
         </button>
         <button
           type="button"
           className="btn-primary flex-[1.4]"
           onClick={() => navigate(`/trip/${tripId}/bill/new`)}
         >
+          <Icon name="plus" />
           เพิ่มบิล
         </button>
       </div>
@@ -370,27 +334,116 @@ export function TripDashboardScreen() {
         prefill={prefill}
         onClose={() => setSheetOpen(false)}
       />
+
+      <ShareSheet
+        open={sharing}
+        onClose={() => setSharing(false)}
+        title={trip.name}
+        buildText={() => buildShareText(trip.name, members, outstanding)}
+        // ฝังข้อมูลทั้งทริปไว้ในลิงก์เอง เพื่อนกดแล้วเห็นเลย ไม่ต้องมี server
+        buildLink={async () =>
+          shareUrl(
+            await encodeShare({
+              trips: [trip],
+              members,
+              bills,
+              settlements: selectTripSettlements(state, tripId),
+              waivers: selectTripWaivers(state, tripId),
+            }),
+          )
+        }
+      />
     </div>
   );
 }
 
-function Stat({
-  label,
-  value,
-  tone = 'default',
+/**
+ * แชร์ทริป — สรุปข้อความ หรือลิงก์ที่มีข้อมูลทั้งทริปอยู่ในตัว
+ * ต้องบอกก่อนกดว่าในลิงก์มีอะไรบ้าง คนส่งจะได้ตัดสินใจเอง
+ */
+function ShareSheet({
+  open,
+  onClose,
+  title,
+  buildText,
+  buildLink,
 }: {
-  label: string;
-  value: number;
-  tone?: 'default' | 'owed' | 'settled';
+  open: boolean;
+  onClose: () => void;
+  title: string;
+  buildText: () => string;
+  buildLink: () => Promise<string>;
 }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  /** มีแผ่นแชร์ของเครื่องก็ใช้ ส่งเข้าแชตได้เลย ไม่มีค่อยคัดลอก */
+  const send = async (data: ShareData, text: string, done: string) => {
+    setError(null);
+    if (navigator.share) {
+      try {
+        await navigator.share(data);
+        onClose();
+        return;
+      } catch (cause) {
+        if (cause instanceof DOMException && cause.name === 'AbortError') return;
+      }
+    }
+    if (await copyToClipboard(text)) {
+      showToast(done);
+      onClose();
+    } else {
+      setError('คัดลอกไม่สำเร็จ ลองใหม่อีกครั้ง');
+    }
+  };
+
   return (
-    <div>
-      <p className="text-2xs text-ink-soft">{label}</p>
-      <p className="tnum mt-0.5 text-[13px] font-medium">
-        <span className={tone === 'owed' ? 'text-owed' : tone === 'settled' ? 'text-settled' : ''}>
-          {formatBaht(value)}
-        </span>
+    <Sheet open={open} title="แชร์ทริป" onClose={onClose}>
+      <button
+        type="button"
+        className="btn-primary w-full"
+        onClick={() => {
+          const text = buildText();
+          void send({ title, text }, text, 'คัดลอกสรุปแล้ว');
+        }}
+      >
+        ส่งสรุปเป็นข้อความ
+      </button>
+      <p className="mt-1.5 text-2xs text-ink-soft">บอกว่าใครต้องโอนให้ใครเท่าไร วางในแชตได้เลย</p>
+
+      <button
+        type="button"
+        className="btn-quiet mt-4 w-full"
+        disabled={busy}
+        onClick={async () => {
+          setBusy(true);
+          setError(null);
+          try {
+            const url = await buildLink();
+            await send(
+              { title, url },
+              url,
+              url.length > SHARE_LENGTH_WARNING
+                ? 'คัดลอกแล้ว ลิงก์ยาว บางแอปอาจตัดท้าย'
+                : 'คัดลอกลิงก์แล้ว',
+            );
+          } catch {
+            setError('ทำลิงก์ไม่สำเร็จ ลองใหม่อีกครั้ง');
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        {busy ? 'กำลังทำลิงก์…' : 'ส่งลิงก์ให้เปิดดูทั้งทริป'}
+      </button>
+      <p className="mt-1.5 text-2xs text-ink-soft">
+        ใครมีลิงก์ก็เปิดดูได้ ในลิงก์มีชื่อทุกคน บิลทุกใบ หมายเหตุ และเลขอ้างอิง แต่ไม่มีรูป
       </p>
-    </div>
+      {error && (
+        <p role="alert" className="note-warn mt-3">
+          {error}
+        </p>
+      )}
+    </Sheet>
   );
 }

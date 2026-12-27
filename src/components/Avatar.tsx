@@ -13,7 +13,7 @@ export function Avatar({
   return (
     <span
       aria-hidden
-      className="inline-flex shrink-0 items-center justify-center rounded-full font-medium text-paper"
+      className="inline-flex shrink-0 items-center justify-center rounded-full font-medium text-white"
       style={{
         width: size,
         height: size,

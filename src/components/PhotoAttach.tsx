@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
+import { useBackClose } from '../lib/backStack';
 import { compressImage } from '../lib/image';
-import { deletePhoto, loadPhoto, savePhoto } from '../store/photos';
+import { useFocusTrap } from '../lib/useFocusTrap';
+import { loadPhoto, savePhoto } from '../store/photos';
+import { Icon } from './Icon';
 
 /**
  * PhotoAttach — ถ่ายรูปบิลหรือสลิปโอนแนบไว้กับรายการ
@@ -29,6 +32,9 @@ export function PhotoAttach({
   const [viewing, setViewing] = useState<string | null>(null);
 
   const full = ids.length >= max;
+  // ย่อรูปใช้เวลา ระหว่างนั้นรายการอาจเปลี่ยนไปแล้ว ต้องต่อท้ายของล่าสุดเสมอ
+  const latest = useRef(ids);
+  latest.current = ids;
 
   const accept = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -41,7 +47,7 @@ export function PhotoAttach({
         const { blob } = await compressImage(file);
         added.push(await savePhoto(blob));
       }
-      onChange([...ids, ...added]);
+      onChange([...latest.current, ...added]);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'บันทึกรูปไม่สำเร็จ');
     } finally {
@@ -51,22 +57,24 @@ export function PhotoAttach({
     }
   };
 
-  const remove = async (id: string) => {
-    onChange(ids.filter((entry) => entry !== id));
-    await deletePhoto(id);
-  };
+  /**
+   * เอาออกจากรายการเท่านั้น ยังไม่ลบไฟล์
+   * ถ้าลบตรงนี้แล้วผู้ใช้กดทิ้งร่าง บิลตัวจริงจะชี้ไปหารูปที่ไม่มีแล้ว
+   * ไฟล์ที่ไม่มีใครอ้างถึงมีรอบเก็บกวาดจัดการให้อยู่แล้ว
+   */
+  const remove = (id: string) => onChange(latest.current.filter((entry) => entry !== id));
 
   return (
     <div>
-      <p className="text-2xs uppercase tracking-wide text-ink-soft">{label}</p>
+      <p className="label">{label}</p>
 
       {ids.length > 0 && (
-        <ul className="mt-2 flex flex-wrap gap-2">
+        <ul className="mt-2 flex flex-wrap gap-4">
           {ids.map((id) => (
             <li key={id} className="relative">
               <button
                 type="button"
-                className="block h-20 w-20 overflow-hidden border border-rule bg-paper-sunk"
+                className="block h-20 w-20 overflow-hidden rounded-xl bg-paper-sunk"
                 onClick={() => setViewing(id)}
                 aria-label="ดูรูปเต็ม"
               >
@@ -74,12 +82,13 @@ export function PhotoAttach({
               </button>
               <button
                 type="button"
-                className="absolute -right-1.5 -top-1.5 flex h-6 w-6 items-center justify-center
-                           rounded-full border border-rule bg-paper text-[13px] text-ink-soft"
+                className="absolute -right-3 -top-3 flex h-touch w-touch items-center justify-center"
                 onClick={() => remove(id)}
                 aria-label="ลบรูปนี้"
               >
-                ×
+                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-ink text-paper">
+                  <Icon name="close" size={14} />
+                </span>
               </button>
             </li>
           ))}
@@ -93,6 +102,7 @@ export function PhotoAttach({
           disabled={busy || full}
           onClick={() => cameraRef.current?.click()}
         >
+          <Icon name="camera" />
           {busy ? 'กำลังบันทึก…' : 'ถ่ายรูป'}
         </button>
         <button
@@ -101,7 +111,7 @@ export function PhotoAttach({
           disabled={busy || full}
           onClick={() => libraryRef.current?.click()}
         >
-          เลือกจากคลังรูป
+          เลือกจากคลัง
         </button>
       </div>
 
@@ -135,8 +145,9 @@ export function PhotoAttach({
 }
 
 /** โหลด Blob จาก IndexedDB มาแสดง และคืน object URL ทุกครั้งที่เลิกใช้ */
-function usePhotoUrl(id: string | null): string | null {
+function usePhotoUrl(id: string | null): { url: string | null; missing: boolean } {
   const [url, setUrl] = useState<string | null>(null);
+  const [missing, setMissing] = useState(false);
 
   useEffect(() => {
     if (!id) {
@@ -145,23 +156,38 @@ function usePhotoUrl(id: string | null): string | null {
     }
     let objectUrl: string | null = null;
     let cancelled = false;
-    loadPhoto(id).then((blob) => {
-      if (cancelled || !blob) return;
-      objectUrl = URL.createObjectURL(blob);
-      setUrl(objectUrl);
-    });
+    setMissing(false);
+    loadPhoto(id)
+      .then((blob) => {
+        if (cancelled) return;
+        if (!blob) {
+          setMissing(true);
+          return;
+        }
+        objectUrl = URL.createObjectURL(blob);
+        setUrl(objectUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setMissing(true);
+      });
     return () => {
       cancelled = true;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [id]);
 
-  return url;
+  return { url, missing };
 }
 
 export function PhotoThumb({ id }: { id: string }) {
-  const url = usePhotoUrl(id);
-  if (!url) return <span className="block h-full w-full bg-paper-sunk" />;
+  const { url, missing } = usePhotoUrl(id);
+  if (!url) {
+    return (
+      <span className="flex h-full w-full items-center justify-center text-center text-2xs text-ink-faint">
+        {missing && 'ไม่พบรูป'}
+      </span>
+    );
+  }
   return <img src={url} alt="" className="h-full w-full object-cover" />;
 }
 
@@ -191,7 +217,7 @@ export function PhotoPicker({
                 type="button"
                 aria-pressed={active}
                 aria-label={`อ่านจากรูปที่ ${index + 1}`}
-                className={`block h-16 w-16 overflow-hidden border-2 ${
+                className={`block h-16 w-16 overflow-hidden rounded-xl border-2 ${
                   active ? 'border-accent' : 'border-rule opacity-50'
                 }`}
                 onClick={() => onSelect(id)}
@@ -213,7 +239,7 @@ export function PhotoLightbox({ id, label = 'ดูรูป', size = 36 }: { id
     <>
       <button
         type="button"
-        className="shrink-0 overflow-hidden border border-rule bg-paper-sunk"
+        className="shrink-0 overflow-hidden rounded-lg bg-paper-sunk"
         style={{ width: size, height: size }}
         onClick={() => setOpen(true)}
         aria-label={label}
@@ -226,38 +252,35 @@ export function PhotoLightbox({ id, label = 'ดูรูป', size = 36 }: { id
 }
 
 function PhotoViewer({ id, onClose }: { id: string; onClose: () => void }) {
-  const url = usePhotoUrl(id);
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  const { url, missing } = usePhotoUrl(id);
+  const panel = useRef<HTMLDivElement>(null);
+  useBackClose(true, onClose);
+  useFocusTrap(true, panel, onClose);
 
   return (
     <div
+      ref={panel}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="รูปที่แนบไว้"
-      className="fixed inset-0 z-50 flex flex-col bg-ink/95"
+      className="fixed inset-0 z-[70] flex flex-col bg-black/95 pt-[env(safe-area-inset-top)] text-white outline-none"
     >
       <div className="flex justify-end p-3">
-        <button type="button" className="tap px-3 text-[15px] text-paper" onClick={onClose}>
+        <button type="button" className="tap px-3 text-[15px]" onClick={onClose}>
           ปิด
         </button>
       </div>
       <button
         type="button"
-        aria-label="ปิด"
+        aria-label="แตะรูปเพื่อปิด"
         className="flex flex-1 items-center justify-center overflow-auto p-3"
         onClick={onClose}
       >
         {url ? (
           <img src={url} alt="รูปที่แนบไว้" className="max-h-full max-w-full object-contain" />
         ) : (
-          <span className="text-sm text-paper/70">กำลังเปิดรูป…</span>
+          <span className="text-sm text-white/80">{missing ? 'ไม่พบรูปนี้ในเครื่องแล้ว' : 'กำลังเปิดรูป…'}</span>
         )}
       </button>
     </div>

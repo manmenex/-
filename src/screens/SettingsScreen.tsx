@@ -2,9 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { AppBar } from '../components/AppBar';
 import { Avatar } from '../components/Avatar';
+import { Icon } from '../components/Icon';
 import { Sheet } from '../components/Sheet';
+import { showToast } from '../components/Toast';
 import { noAutofill } from '../components/Inputs';
 import { currencyOf } from '../core/currency';
+import { leaveLayers } from '../lib/backStack';
 import { BUILD_INFO, applyUpdate, checkForUpdate, forceReload, onUpdateReady } from '../lib/appUpdate';
 import { photosInUse, selectTripMembers, useTripStore } from '../store/tripStore';
 
@@ -35,6 +38,8 @@ export function SettingsScreen() {
     setExporting(true);
     try {
       await runExport();
+    } catch {
+      setMessage({ tone: 'error', text: 'ทำไฟล์สำรองไม่สำเร็จ ลองปิดแอปอื่นแล้วลองใหม่' });
     } finally {
       setExporting(false);
     }
@@ -51,18 +56,23 @@ export function SettingsScreen() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    // บางเครื่องเริ่มดาวน์โหลดช้า คืน URL ทันทีจะได้ไฟล์ว่าง
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
     setMessage({ tone: 'ok', text: 'บันทึกไฟล์สำรองแล้ว' });
   };
 
   const importFile = async (file: File, mode: 'merge' | 'replace') => {
-    const text = await file.text();
-    const result = await useTripStore.getState().importJSON(text, mode);
-    setMessage(
-      result.ok
-        ? { tone: 'ok', text: 'นำข้อมูลเข้าเรียบร้อย' }
-        : { tone: 'error', text: result.error ?? 'นำข้อมูลเข้าไม่สำเร็จ' },
-    );
+    try {
+      const text = await file.text();
+      const result = await useTripStore.getState().importJSON(text, mode);
+      setMessage(
+        result.ok
+          ? { tone: 'ok', text: 'นำข้อมูลเข้าเรียบร้อย' }
+          : { tone: 'error', text: result.error ?? 'นำข้อมูลเข้าไม่สำเร็จ' },
+      );
+    } catch {
+      setMessage({ tone: 'error', text: 'อ่านไฟล์นี้ไม่ได้ ข้อมูลเดิมยังอยู่ครบ' });
+    }
   };
 
   return (
@@ -70,22 +80,24 @@ export function SettingsScreen() {
       <AppBar title="ตั้งค่า" back={trip ? `/trip/${trip.id}` : '/'} subtitle={trip?.name} />
 
       {trip && (
-        <section className="px-5 pt-6">
-          <p className="text-2xs uppercase tracking-wide text-ink-soft">ชื่อทริป</p>
+        <section className="card mx-4 mt-1 p-4">
+          <p className="label">ชื่อทริป</p>
           <input
-            className="field text-[17px]"
+            className="field mt-1"
+            aria-label="ชื่อทริป"
             value={trip.name}
             {...noAutofill}
             onChange={(event) => useTripStore.getState().renameTrip(trip.id, event.target.value)}
           />
 
-          <p className="mt-7 text-2xs uppercase tracking-wide text-ink-soft">สมาชิก</p>
+          <p className="mt-5 label">สมาชิก</p>
           <ul className="mt-1">
             {members.map((member) => (
-              <li key={member.id} className="flex items-center gap-3 border-b border-rule py-2">
+              <li key={member.id} className="flex items-center gap-3 py-1">
                 <Avatar member={member} size={28} />
                 <input
-                  className="field flex-1 border-0 py-1"
+                  className="field flex-1"
+                  aria-label={`ชื่อของ ${member.name}`}
                   value={member.name}
                   {...noAutofill}
                   onChange={(event) =>
@@ -94,14 +106,14 @@ export function SettingsScreen() {
                 />
                 <button
                   type="button"
-                  className="tap w-8 text-ink-faint"
+                  className="tap -mr-2 flex items-center justify-center text-ink-soft"
                   aria-label={`ลบ ${member.name}`}
                   onClick={() => {
                     const result = useTripStore.getState().removeMember(member.id);
-                    if (!result.ok) setMessage({ tone: 'error', text: result.reason ?? '' });
+                    showToast(result.ok ? `ลบ ${member.name} แล้ว` : (result.reason ?? 'ลบไม่ได้'));
                   }}
                 >
-                  ×
+                  <Icon name="close" size={18} />
                 </button>
               </li>
             ))}
@@ -111,6 +123,7 @@ export function SettingsScreen() {
               className="field flex-1"
               value={newMember}
               placeholder="เพิ่มคนใหม่"
+              aria-label="ชื่อคนใหม่"
               {...noAutofill}
               onChange={(event) => setNewMember(event.target.value)}
             />
@@ -130,16 +143,15 @@ export function SettingsScreen() {
       )}
 
       {trip && (
-        <section className="mt-8 px-5">
-          <p className="text-2xs uppercase tracking-wide text-ink-soft">สกุลเงิน</p>
+        <section className="card mx-4 mt-3 p-4">
+          <p className="label">สกุลเงิน</p>
           <Link
             to={`/trip/${trip.id}/rate`}
-            className="mt-2 flex items-baseline justify-between border-b border-rule py-3 active:bg-paper-sunk"
+            className="flex min-h-touch items-center justify-between"
           >
             <span className="text-[15px]">อัตราแลกเปลี่ยนของทริปนี้</span>
             <span className="text-[13px] text-ink-soft">
               {trip.defaultCurrency ? currencyOf(trip.defaultCurrency).name : 'บาท'}
-              <span className="text-ink-faint"> →</span>
             </span>
           </Link>
           <p className="mt-1.5 text-2xs text-ink-soft">
@@ -148,8 +160,8 @@ export function SettingsScreen() {
         </section>
       )}
 
-      <section className="mt-8 px-5">
-        <p className="text-2xs uppercase tracking-wide text-ink-soft">ข้อมูลทั้งหมด</p>
+      <section className="card mx-4 mt-3 p-4">
+        <p className="label">ข้อมูลทั้งหมด</p>
         <p className="mt-1 text-[13px] text-ink-soft">
           {Object.keys(state.trips).length} ทริป · {Object.keys(state.bills).length} บิล ·{' '}
           {Object.keys(state.settlements).length} การคืนเงิน
@@ -159,7 +171,7 @@ export function SettingsScreen() {
         <button type="button" className="btn-quiet mt-3 w-full" disabled={exporting} onClick={exportFile}>
           {exporting ? 'กำลังเตรียมไฟล์…' : 'บันทึกไฟล์สำรอง (JSON)'}
         </button>
-        <p className="mt-1 text-2xs text-ink-faint">
+        <p className="mt-1 text-2xs text-ink-soft">
           {photoCount > 0
             ? 'ไฟล์รวมรูปบิลและสลิปที่ถ่ายไว้ด้วย ไฟล์จึงใหญ่กว่าปกติ แต่กู้กลับมาได้ครบ'
             : 'ข้อมูลทั้งหมดอยู่ในเครื่องนี้เท่านั้น เก็บไฟล์นี้ไว้เผื่อเปลี่ยนเครื่องหรือล้างข้อมูลเบราว์เซอร์'}
@@ -179,14 +191,19 @@ export function SettingsScreen() {
         <button type="button" className="btn-quiet mt-2 w-full" onClick={() => fileRef.current?.click()}>
           นำไฟล์สำรองเข้า (รวมกับของเดิม)
         </button>
+        {message && (
+          <p role="status" className={`mt-3 ${message.tone === 'ok' ? 'note' : 'note-warn'}`}>
+            {message.text}
+          </p>
+        )}
       </section>
 
       {/*
         เวอร์ชันที่กำลังรันอยู่ — เคยเสียเวลาเดากันหลายรอบว่า deploy ขึ้นแล้วหรือยัง
         ตัวเลขตรงนี้ตอบได้ในวินาทีเดียวโดยไม่ต้องเดา
       */}
-      <section className="mt-8 px-5">
-        <p className="text-2xs uppercase tracking-wide text-ink-soft">เวอร์ชันแอป</p>
+      <section className="card mx-4 mt-3 p-4">
+        <p className="label">เวอร์ชันแอป</p>
         <p className="mt-1 text-[17px] font-semibold">v{BUILD_INFO.version}</p>
         <p className="tnum text-2xs text-ink-soft">{formatBuildTime(BUILD_INFO.time)}</p>
 
@@ -236,13 +253,13 @@ export function SettingsScreen() {
         */}
         <button
           type="button"
-          className="tap mt-3 text-[13px] text-accent"
+          className="link"
           onClick={() => setStuck((current) => !current)}
         >
           กดอัปเดตแล้วยังเป็นเวอร์ชันเดิม?
         </button>
         {stuck && (
-          <div className="mt-2 border-l-2 border-rule px-3 py-2">
+          <div className="note mt-1">
             <p className="text-[13px] text-ink-soft">
               ล้างไฟล์แอปที่ค้างอยู่แล้วโหลดใหม่ทั้งหมด
               <span className="mt-0.5 block text-2xs">
@@ -252,7 +269,9 @@ export function SettingsScreen() {
             <button
               type="button"
               className="btn-quiet mt-2 w-full"
-              onClick={() => void forceReload()}
+              onClick={async () => {
+                if (!(await forceReload())) showToast('ต้องต่อเน็ตก่อน ถึงจะโหลดแอปใหม่ได้');
+              }}
             >
               บังคับโหลดใหม่
             </button>
@@ -261,7 +280,7 @@ export function SettingsScreen() {
       </section>
 
       {trip && (
-        <section className="mt-8 px-5">
+        <section className="card mx-4 mt-3 p-4">
           <button
             type="button"
             className="btn-quiet w-full"
@@ -280,24 +299,12 @@ export function SettingsScreen() {
 
           <button
             type="button"
-            className="btn-quiet mt-4 w-full text-owed"
+            className="btn-danger mt-4 w-full"
             onClick={() => setDeleting(true)}
           >
             ลบทริปนี้
           </button>
         </section>
-      )}
-
-      {message && (
-        <p
-          className={`mx-5 mt-5 border-l-2 px-3 py-2 text-[13px] ${
-            message.tone === 'ok'
-              ? 'border-settled bg-[#F4F7EE] text-settled'
-              : 'border-owed bg-accent-soft text-owed'
-          }`}
-        >
-          {message.text}
-        </p>
       )}
 
       <Sheet open={deleting} title="ลบทริปนี้" onClose={() => setDeleting(false)}>
@@ -309,10 +316,11 @@ export function SettingsScreen() {
         </p>
         <button
           type="button"
-          className="btn-primary mt-5 w-full bg-owed"
+          className="btn-danger mt-5 w-full"
           onClick={() => {
             if (trip) useTripStore.getState().deleteTrip(trip.id);
-            navigate('/', { replace: true });
+            showToast('ลบทริปแล้ว');
+            leaveLayers(() => navigate('/', { replace: true }));
           }}
         >
           ลบทริป

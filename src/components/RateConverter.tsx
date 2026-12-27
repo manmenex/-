@@ -11,6 +11,7 @@ import {
   type ExchangeRate,
 } from '../core/currency';
 import type { Money } from '../core/types';
+import { formatDate } from '../lib/format';
 import { loadRateTable, lookupRate, type RateTable } from '../lib/rates';
 
 /** จำนวนกลมๆ ที่เจอบ่อยตามป้ายราคา ไว้กวาดตาเทียบเร็วๆ */
@@ -79,18 +80,17 @@ export function RateConverter({
 
   return (
     <>
-      <section className="px-5 pt-5">
-        <p className="text-2xs uppercase tracking-wide text-ink-soft">สกุลเงิน</p>
-        <div className="-mx-5 mt-2 flex gap-2 overflow-x-auto px-5 pb-1">
+      <section className="px-4 pt-1">
+        <p className="label">สกุลเงิน</p>
+        <div className="no-scrollbar -mx-4 mt-2 flex gap-2 overflow-x-auto px-4 pb-1">
           {Object.values(CURRENCIES)
             .filter((currency) => currency.code !== HOME_CURRENCY)
             .map((currency) => (
               <button
                 key={currency.code}
                 type="button"
-                className={`shrink-0 border px-3 py-1.5 text-[13px] ${
-                  code === currency.code ? 'border-ink bg-ink text-paper' : 'border-rule text-ink-soft'
-                }`}
+                aria-pressed={code === currency.code}
+                className={`chip ${code === currency.code ? 'chip-on' : ''}`}
                 onClick={() => {
                   onCodeChange(currency.code);
                   setForeign(null);
@@ -103,7 +103,7 @@ export function RateConverter({
         </div>
       </section>
 
-      <section className="rule-solid mt-5 px-5 pt-4">
+      <section className="card mx-4 mt-3 p-4">
         <p className="text-[15px] font-medium">อัตราที่ใช้</p>
         <div className="mt-2 flex items-end gap-2">
           <div className="flex-1">
@@ -129,20 +129,20 @@ export function RateConverter({
         {suggestion && (
           <button
             type="button"
-            className="tap mt-2 block text-left text-[13px] text-accent"
+            className="link mt-2 flex-wrap text-left"
             disabled={Boolean(alreadyUsed)}
             onClick={() => onRateChange(suggestion.rate)}
           >
             {alreadyUsed ? (
               <span className="text-ink-soft">
-                ใช้อัตรา {table?.source || 'อ้างอิง'} ของวันที่ {suggestion.usedDate} อยู่
+                ใช้อัตรา {table?.source || 'อ้างอิง'} ของวันที่ {formatDate(suggestion.usedDate)} อยู่
               </span>
             ) : (
               <>
                 ใช้อัตรา {table?.source || 'อ้างอิง'} {formatMoney(suggestion.rate.from, code)}{' '}
                 {currencyOf(code).name} = {formatMoney(suggestion.rate.to)} บาท
-                <span className="mt-0.5 block text-2xs text-ink-faint">
-                  ของวันที่ {suggestion.usedDate}
+                <span className="mt-0.5 block text-2xs text-ink-soft">
+                  ของวันที่ {formatDate(suggestion.usedDate)}
                 </span>
               </>
             )}
@@ -150,7 +150,7 @@ export function RateConverter({
         )}
 
         {!suggestion && table && (
-          <p className="mt-2 text-2xs text-ink-faint">
+          <p className="mt-2 text-2xs text-ink-soft">
             ยังไม่มีอัตราอ้างอิงของ{currencyOf(code).name} กรอกเองได้เลย
           </p>
         )}
@@ -158,7 +158,7 @@ export function RateConverter({
         {footer}
       </section>
 
-      <section className="rule-solid mt-5 px-5 pt-4">
+      <section className="card mx-4 mt-3 p-4">
         <p className="text-[15px] font-medium">คิดเงิน</p>
         {!usable ? (
           <p className="py-6 text-sm text-ink-soft">กรอกอัตราด้านบนก่อน แล้วช่องนี้จะคิดให้</p>
@@ -192,7 +192,7 @@ export function RateConverter({
                 <p className="mt-0.5 text-2xs text-ink-soft">บาท</p>
               </div>
             </div>
-            <p className="mt-1.5 text-2xs text-ink-faint">พิมพ์ฝั่งไหนก็ได้ อีกฝั่งคิดให้เอง</p>
+            <p className="mt-1.5 text-2xs text-ink-soft">พิมพ์ฝั่งไหนก็ได้ อีกฝั่งคิดให้เอง</p>
 
             <ul className="mt-4 pb-2">
               {quick.map((entry) => (

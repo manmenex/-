@@ -75,8 +75,14 @@ export function applyUpdate(): void {
  * ล้างเฉพาะ Cache Storage (ไฟล์แอป) และถอน service worker ทิ้ง
  * ไม่แตะ IndexedDB เด็ดขาด ทริปกับบิลทั้งหมดอยู่ตรงนั้น
  */
-export async function forceReload(): Promise<void> {
-  if (reloading) return;
+export async function forceReload(): Promise<boolean> {
+  if (reloading) return true;
+  // ล้างแคชตอนไม่มีเน็ต แอปจะเปิดไม่ขึ้นเลยจนกว่าจะต่อเน็ตได้ ต้องลองถึง server จริงก่อน
+  try {
+    await fetch(`./?online=${Date.now()}`, { method: 'HEAD', cache: 'no-store' });
+  } catch {
+    return false;
+  }
   reloading = true;
   try {
     if ('caches' in window) {
@@ -89,6 +95,22 @@ export async function forceReload(): Promise<void> {
     // ล้างไม่สำเร็จก็ยังโหลดใหม่ต่อ อย่างน้อยได้ลอง
   }
   window.location.reload();
+  return true;
+}
+
+/** กำลังกรอกบิลหรือเปิดแผ่นอะไรอยู่ โหลดหน้าใหม่ตอนนี้สิ่งที่พิมพ์ค้างจะหาย */
+const isBusy = (): boolean =>
+  /\/bill\/(new|[^/]+\/edit)/.test(window.location.hash) ||
+  document.querySelector('[role="dialog"]') !== null;
+
+function reloadWhenIdle(): void {
+  if (reloading) return;
+  if (!isBusy()) {
+    reloading = true;
+    window.location.reload();
+    return;
+  }
+  window.setTimeout(reloadWhenIdle, 3000);
 }
 
 export function setupAppUpdates(): void {
@@ -119,6 +141,17 @@ export function setupAppUpdates(): void {
    */
   navigator.serviceWorker?.addEventListener('controllerchange', () => {
     if (!hadController || reloading) return;
+    markReady();
+    reloadWhenIdle();
+  });
+
+  /**
+   * แอปรุ่นเก่าเปิดค้างอยู่ แต่ไฟล์ส่วนที่โหลดทีหลังถูกแทนด้วยรุ่นใหม่แล้ว
+   * โหลดหน้าใหม่ครั้งเดียว ถ้ายังพังอยู่แปลว่าเป็นเรื่องเน็ต ไม่ใช่เรื่องรุ่น
+   */
+  window.addEventListener('vite:preloadError', () => {
+    if (reloading || !navigator.onLine || sessionStorage.getItem('chunk-reload')) return;
+    sessionStorage.setItem('chunk-reload', '1');
     reloading = true;
     window.location.reload();
   });

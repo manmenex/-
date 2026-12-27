@@ -29,6 +29,8 @@ export interface BillDraft {
   /** แก้ยอดบนบิลเองแล้ว ห้ามให้ยอดวิ่งตามรายการอีก (ร่างเก่าไม่มีค่านี้) */
   totalTouched?: boolean;
   multiPayer?: boolean;
+  /** รายการที่พิมพ์ค้างในช่อง ยังไม่ได้กดเพิ่ม */
+  pending?: { name: string; price: Money | null; quantity: number; mode: 'total' | 'unit' };
   updatedAt: string;
 }
 

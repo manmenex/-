@@ -3,11 +3,13 @@ import { Link, useParams } from 'react-router-dom';
 import { Amount, balanceTone } from '../components/Amount';
 import { AppBar } from '../components/AppBar';
 import { Avatar } from '../components/Avatar';
+import { Icon } from '../components/Icon';
+import { showToast } from '../components/Toast';
 import { formatBaht } from '../core/money';
 import { computeOutstanding, type Outstanding } from '../core/settle';
 import type { Bill } from '../core/types';
 import { CATEGORY_LABEL, formatDate } from '../lib/format';
-import { decodeShare } from '../lib/shareLink';
+import { adoptIds, decodeShare } from '../lib/shareLink';
 import type { AppData } from '../store/export';
 import { useTripStore } from '../store/tripStore';
 
@@ -27,8 +29,13 @@ export function SharedTripScreen() {
 
   useEffect(() => {
     let cancelled = false;
-    void decodeShare(token).then((data) => {
+    // เปิดลิงก์ที่สองในแท็บเดิม ต้องเริ่มใหม่หมด ไม่ใช่ค้าง "คัดลอกแล้ว" ของลิงก์แรก
+    setImported(false);
+    setState({ status: 'loading' });
+    void decodeShare(token).then((shared) => {
       if (cancelled) return;
+      // id ในลิงก์สั้นและซ้ำกันทุกทริป ต้องตั้งใหม่ก่อน ไม่งั้นเก็บสองทริปแล้วทับกัน
+      const data = shared && adoptIds(shared, token);
       if (!data || data.trips.length === 0) {
         setState({ status: 'error' });
         return;
@@ -82,16 +89,21 @@ export function SharedTripScreen() {
   const bills: Bill[] = [...data.bills].sort((a, b) => (a.date < b.date ? 1 : -1));
 
   return (
-    <div className="min-h-dvh pb-28">
+    <div className="min-h-dvh pb-32">
       <AppBar title={trip.name} subtitle={`${members.length} คน · ${bills.length} บิล · อ่านอย่างเดียว`} back="/" />
 
-      <p className="mx-5 mt-4 border-l-2 border-accent bg-accent-soft px-3 py-2 text-2xs text-ink-soft">
+      <div className="space-y-3 px-4 pt-1">
+      <p className="note">
         นี่คือสรุปที่เพื่อนแชร์มา แก้ไขไม่ได้ และไม่กระทบทริปของคุณเอง
       </p>
 
-      <section className="px-5 pb-6 pt-5">
+      <section className="card p-4">
         {outstanding.settlementPlan.length === 0 ? (
-          <p className="text-[26px] font-semibold leading-tight text-settled">เคลียร์ครบแล้ว</p>
+          <p className={outstanding.problems.length > 0 ? 'text-owed' : 'text-[22px] font-semibold text-settled'}>
+            {outstanding.problems.length > 0
+              ? 'มีบิลที่ยอดไม่ตรง ยังสรุปยอดโอนไม่ได้'
+              : 'เคลียร์ครบแล้ว'}
+          </p>
         ) : (
           <>
             <p className="text-[17px] font-semibold">
@@ -105,7 +117,7 @@ export function SharedTripScreen() {
                 >
                   <span className="flex items-center gap-1.5">
                     {memberOf(transfer.from) && <Avatar member={memberOf(transfer.from)!} size={26} />}
-                    <span className="text-ink-faint">→</span>
+                    <Icon name="arrow" size={16} className="text-ink-soft" />
                     {memberOf(transfer.to) && <Avatar member={memberOf(transfer.to)!} size={26} />}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-[15px]">
@@ -119,14 +131,14 @@ export function SharedTripScreen() {
         )}
       </section>
 
-      <section className="rule-solid grid grid-cols-3 gap-2 px-5 py-3">
+      <section className="card grid grid-cols-3 gap-2 p-4">
         <Stat label="ใช้ไป" value={outstanding.totals.tripTotal} />
         <Stat label="คืนแล้ว" value={outstanding.totals.settledTotal} />
         <Stat label="ยังค้าง" value={outstanding.totals.outstanding} />
       </section>
 
-      <section className="rule-solid px-5 pt-4">
-        <h2 className="text-2xs uppercase tracking-wide text-ink-soft">สถานะรายคน</h2>
+      <section className="card p-4">
+        <h2 className="text-[16px] font-semibold">สถานะรายคน</h2>
         <ul className="mt-1">
           {outstanding.perMember.map((summary) => {
             const member = memberOf(summary.memberId);
@@ -134,9 +146,12 @@ export function SharedTripScreen() {
             return (
               <li key={summary.memberId} className="flex items-center gap-2 border-b border-rule py-2.5">
                 <Avatar member={member} size={28} />
-                <span className="min-w-0 flex-1 truncate text-[15px]">{member.name}</span>
-                <Amount value={summary.paid} size="sm" tone="muted" className="w-20 text-right" />
-                <Amount value={summary.share} size="sm" tone="muted" className="w-20 text-right" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[15px] leading-relaxed">{member.name}</span>
+                  <span className="tnum block text-2xs text-ink-soft">
+                    จ่ายไป {formatBaht(summary.paid)} · ส่วนตัวเอง {formatBaht(summary.share)}
+                  </span>
+                </span>
                 <Amount
                   value={summary.balance}
                   size="md"
@@ -148,11 +163,10 @@ export function SharedTripScreen() {
             );
           })}
         </ul>
-        <p className="py-2 text-2xs text-ink-faint">จ่ายให้ร้าน / ส่วนของตัวเอง / สุทธิ</p>
       </section>
 
-      <section className="rule-solid px-5 pt-4">
-        <h2 className="text-2xs uppercase tracking-wide text-ink-soft">บิลทั้งหมด</h2>
+      <section className="card p-4">
+        <h2 className="text-[16px] font-semibold">บิลทั้งหมด</h2>
         <ul className="mt-1">
           {bills.map((entry) => (
             <li key={entry.id} className="flex items-baseline gap-3 border-b border-rule py-3">
@@ -163,13 +177,15 @@ export function SharedTripScreen() {
                   {entry.payers.map((payer) => nameOf(payer.memberId)).join(', ') || '—'}
                 </span>
               </span>
-              <Amount value={entry.statedTotal} size="md" />
+              <Amount value={entry.statedTotal} currency={entry.currency} />
             </li>
           ))}
         </ul>
       </section>
 
-      <div className="dock fixed inset-x-0 z-30 mx-auto max-w-[430px] border-t border-rule bg-paper/95 px-3 pt-3 backdrop-blur">
+      </div>
+
+      <div className="dock fixed inset-x-0 z-30 mx-auto max-w-[430px] border-t border-rule bg-paper px-4 pt-3">
         <button
           type="button"
           className="btn-primary w-full"
@@ -178,6 +194,9 @@ export function SharedTripScreen() {
             const json = JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), ...data });
             const result = await useTripStore.getState().importJSON(json, 'merge');
             setImported(result.ok);
+            showToast(
+              result.ok ? 'เก็บทริปไว้ในเครื่องแล้ว' : (result.error ?? 'เก็บทริปไม่สำเร็จ'),
+            );
           }}
         >
           {imported ? 'คัดลอกเข้าเครื่องแล้ว' : 'เก็บทริปนี้ไว้ในเครื่องฉัน'}

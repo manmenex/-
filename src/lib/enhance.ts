@@ -127,7 +127,7 @@ export function readLight(image: GrayImage): LightReading {
 
 /** มืดหรือมีเงาจนตัวอ่านทำงานกับรูปดิบได้ไม่ดี */
 export function needsEnhance(light: LightReading): boolean {
-  return light.paper < 130 || light.evenness < 0.55;
+  return light.paper < 130 || light.evenness < 0.55 || light.noise > NOISY;
 }
 
 /** จุดรบกวนแรงกว่านี้ต้องเกลี่ยก่อน ไม่งั้นเร่งแสงแล้วเม็ดจะกลายเป็นจุดวรรณยุกต์ */
@@ -194,7 +194,18 @@ export function flattenLight(input: GrayImage, light = readLight(input)): GrayIm
     seen += ratios[ink];
     ink += 1;
   }
-  const stretch = 255 / Math.max(40, PAPER_LEVEL - ink);
+  /**
+   * เม็ดจุดบนพื้นกระดาษต้องหายไปเป็นขาว ไม่งั้นตัวอ่านเห็นเป็นจุดเต็มใบ
+   * หมึกกินพื้นที่ไม่ถึงหนึ่งในห้าของใบเสร็จ ที่เหลือคือกระดาษกับเม็ด
+   * รูปที่สะอาดค่านี้อยู่ชิดขาวอยู่แล้ว จึงไม่กระทบ
+   */
+  let white = ink;
+  while (white < PAPER_LEVEL && seen + ratios[white] < data.length * 0.2) {
+    seen += ratios[white];
+    white += 1;
+  }
+  white = Math.max(PAPER_LEVEL * 0.7, white);
+  const stretch = 255 / Math.max(40, white - ink);
   for (let index = 0; index < out.length; index += 1) out[index] = (out[index] - ink) * stretch;
   return { data: out, width, height };
 }

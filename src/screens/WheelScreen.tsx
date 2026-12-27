@@ -34,7 +34,7 @@ export function WheelScreen() {
     <div className="min-h-dvh pb-10">
       <AppBar title="กงล้อแห่งโชคชะตา" subtitle={trip.name} back={`/trip/${tripId}`} />
 
-      <div className="px-5 pt-5">
+      <div className="card mx-4 mt-1 p-4">
         <WheelOfFate
           members={members}
           bills={bills}
@@ -48,8 +48,8 @@ export function WheelScreen() {
         />
 
         <p className="mt-8 text-2xs leading-relaxed text-ink-faint">
-          สุ่มด้วย crypto.getRandomValues และตัดความเอนเอียงจากการหารเศษออกแล้ว
-          ทุกคนบนกงล้อมีโอกาสเท่ากันเป๊ะ ผู้ชนะถูกเลือกก่อนกงล้อจะเริ่มหมุน
+          ทุกคนบนกงล้อมีโอกาสเท่ากัน
+          ผู้ชนะถูกสุ่มไว้ก่อนกงล้อเริ่มหมุน
           ภาพที่หมุนเป็นแค่การประกาศผล
         </p>
       </div>

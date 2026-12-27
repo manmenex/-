@@ -20,7 +20,7 @@ const HANDLES: { corner: Corner; className: string }[] = [
 ];
 
 /** ครึ่งหนึ่งของขนาดปุ่มจับ ใช้ดันให้ปุ่มคร่อมมุมพอดี */
-const HANDLE = 32;
+const HANDLE = 44;
 
 export function CropBox({
   photoId,
@@ -40,16 +40,22 @@ export function CropBox({
   useEffect(() => {
     let objectUrl: string | null = null;
     let cancelled = false;
-    loadPhoto(photoId).then((blob) => {
-      if (cancelled || !blob) return;
-      objectUrl = URL.createObjectURL(blob);
-      setUrl(objectUrl);
-    });
+    loadPhoto(photoId)
+      .then((blob) => {
+        if (cancelled || !blob) return;
+        objectUrl = URL.createObjectURL(blob);
+        setUrl(objectUrl);
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [photoId]);
+
+  /** เลิกฟังนิ้วเมื่อแผ่นถูกปิดกลางการลาก */
+  const stopDrag = useRef<() => void>();
+  useEffect(() => () => stopDrag.current?.(), []);
 
   const startDrag = (event: React.PointerEvent, corner: Corner | null) => {
     event.preventDefault();
@@ -83,6 +89,7 @@ export function CropBox({
       window.removeEventListener('pointercancel', onEnd);
     };
 
+    stopDrag.current = onEnd;
     window.addEventListener('pointermove', onMove, { passive: false });
     window.addEventListener('pointerup', onEnd);
     window.addEventListener('pointercancel', onEnd);
@@ -161,7 +168,7 @@ export function CropBox({
 
       <button
         type="button"
-        className="tap text-[13px] text-accent"
+        className="link"
         onClick={() => onChange(FULL_CROP)}
       >
         เลือกทั้งรูป

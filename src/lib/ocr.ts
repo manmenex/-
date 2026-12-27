@@ -147,7 +147,41 @@ async function getWorker(mode: OcrMode) {
 }
 
 /** อ่านตัวเลขจากรูป คืนตัวเลือกให้ผู้ใช้แตะเลือกเอง */
-export async function readAmounts(image: Blob, crop?: CropRect): Promise<AmountCandidate[]> {
+export function readAmounts(image: Blob, crop?: CropRect): Promise<AmountCandidate[]> {
+  return exclusive(() => amountsFrom(image, crop));
+}
+
+/** ปิดตัวอ่านเมื่อไม่ได้ใช้นานเท่านี้ เผื่อถ่ายใหม่แล้วอ่านซ้ำจะได้ไม่ต้องโหลดอีกรอบ */
+const IDLE_MS = 20_000;
+let queue: Promise<unknown> = Promise.resolve();
+let idleTimer: number | undefined;
+
+/**
+ * ตัวอ่านมีตัวเดียว ใช้ทีละงาน
+ *
+ * ของเดิมแต่ละหน้าสั่งปิดตัวอ่านเองหลังอ่านเสร็จ ถ้ามีอีกงานใช้อยู่
+ * งานนั้นจะไม่มีวันได้คำตอบ หน้าจอค้างที่ "กำลังอ่าน" ตลอดไป
+ */
+function exclusive<T>(job: () => Promise<T>): Promise<T> {
+  const run = queue.then(async () => {
+    window.clearTimeout(idleTimer);
+    try {
+      return await job();
+    } catch (error) {
+      // ตัวอ่านที่พังแล้วใช้ต่อไม่ได้ รอบหน้าต้องเปิดใหม่
+      await releaseOcr();
+      throw error;
+    } finally {
+      idleTimer = window.setTimeout(() => {
+        queue = queue.then(releaseOcr);
+      }, IDLE_MS);
+    }
+  });
+  queue = run.catch(() => undefined);
+  return run;
+}
+
+async function amountsFrom(image: Blob, crop?: CropRect): Promise<AmountCandidate[]> {
   const worker = await getWorker('amount');
   const { data } = await worker.recognize(image, await rectangleFor(image, crop));
   return extractAmounts(data.text);
@@ -176,7 +210,11 @@ async function rectangleFor(image: Blob, crop?: CropRect) {
  * ขอผลแบบมีตำแหน่งบรรทัด (blocks) ไม่ใช่ข้อความล้วน เพราะต้องรู้ว่า
  * ชื่อรายการกับราคาอยู่บรรทัดเดียวกัน ข้อความล้วนจะปนกันจนแยกไม่ออก
  */
-export async function readReceipt(image: Blob, crop?: CropRect): Promise<ParsedReceipt> {
+export function readReceipt(image: Blob, crop?: CropRect): Promise<ParsedReceipt> {
+  return exclusive(() => receiptFrom(image, crop));
+}
+
+async function receiptFrom(image: Blob, crop?: CropRect): Promise<ParsedReceipt> {
   const worker = await getWorker('receipt');
   const prepared = await prepareForOcr(image, await pixelBoxFor(image, crop));
 
@@ -342,7 +380,7 @@ function linesOf(data: { blocks?: unknown }): ReceiptLine[] {
 }
 
 /** ปล่อย worker ทิ้ง — กิน RAM หลายสิบเมกะไบต์ ไม่ควรค้างไว้หลังใช้เสร็จ */
-export async function releaseOcr(): Promise<void> {
+async function releaseOcr(): Promise<void> {
   if (!workerPromise) return;
   const pending = workerPromise;
   workerPromise = null;
