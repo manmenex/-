@@ -1,5 +1,5 @@
-import { HOME_CURRENCY } from './currency';
-import { allocateTo, formatBaht, sumMoney } from './money';
+import { HOME_CURRENCY, formatMoney } from './currency';
+import { allocateTo, sumMoney } from './money';
 import type { Bill, Debt, Money } from './types';
 
 /**
@@ -91,9 +91,9 @@ export function computeBillDebtsDetailed(
     issues.push({
       code: 'payersMismatch',
       message:
-        `ยอดที่ระบุว่าใครจ่ายรวมได้ ${formatBaht(totalPaid)} ` +
-        `แต่บิลระบุ ${formatBaht(bill.statedTotal)} — ` +
-        `ยังขาดอีก ${formatBaht(bill.statedTotal - totalPaid)}`,
+        `ยอดที่ระบุว่าใครจ่ายรวมได้ ${formatMoney(totalPaid, bill.currency)} ` +
+        `แต่บิลระบุ ${formatMoney(bill.statedTotal, bill.currency)} — ` +
+        `ยังขาดอีก ${formatMoney(bill.statedTotal - totalPaid, bill.currency)}`,
       detail: {
         totalPaid,
         statedTotal: bill.statedTotal,
@@ -109,7 +109,10 @@ export function computeBillDebtsDetailed(
    */
   const foreign = (bill.currency ?? HOME_CURRENCY) !== HOME_CURRENCY;
   const paid =
-    foreign && options.homeTotal !== undefined && totalPaid === bill.statedTotal
+    foreign &&
+    options.homeTotal !== undefined &&
+    totalPaid === bill.statedTotal &&
+    !issues.some((issue) => issue.code === 'negativePayer')
       ? allocateTo(options.homeTotal, localPaid)
       : localPaid;
 

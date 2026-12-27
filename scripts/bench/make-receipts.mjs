@@ -106,6 +106,26 @@ const LAYOUTS = {
     truth: items.map((item) => ({ ...item, quantity: 1, unitPrice: item.lineTotal })),
   }),
 
+  /** มีทั้งลำดับที่และจำนวน คนละคอลัมน์ — ต้องหยิบให้ถูกตัว */
+  'seq-and-qty': (items) => ({
+    head: row([count('ลำดับ'), { text: 'รายการ' }, count('จำนวน'), money('รวม')]),
+    body: items
+      .map((item, index) =>
+        row([count(String(index + 1)), { text: item.name }, count(String(item.quantity)), money(baht(item.lineTotal))]),
+      )
+      .join(''),
+    truth: items,
+  }),
+
+  /** ลำดับที่อยู่คอลัมน์ซ้าย ไม่มีหัวตาราง และไม่มีจำนวน */
+  'seq-column': (items) => ({
+    head: '',
+    body: items
+      .map((item, index) => row([count(String(index + 1)), { text: item.name }, money(baht(item.lineTotal))]))
+      .join(''),
+    truth: items.map((item) => ({ ...item, quantity: 1, unitPrice: item.lineTotal })),
+  }),
+
   /** มีบรรทัดตัวเลือกย่อยราคา 0.00 คั่น */
   modifiers: (items) => ({
     head: row([{ text: 'สินค้า' }, count('Qty'), money('ราคารวม')]),

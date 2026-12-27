@@ -50,13 +50,19 @@ export async function clearPhotos(): Promise<void> {
   if (available) await clear(photoStore);
 }
 
+/** เวลาที่ถ่ายฝังอยู่ใน id อ่านไม่ออกให้ถือว่าเก่ามาก */
+function takenAt(id: string): number {
+  const stamp = parseInt(id.split('-')[1] ?? '', 36);
+  return Number.isFinite(stamp) && stamp <= Date.now() ? stamp : 0;
+}
+
 /**
  * ลบรูปที่ไม่มีบิลหรือการโอนใบไหนอ้างถึงแล้ว
  * เรียกหลังลบบิล/ลบทริป ไม่งั้นรูปจะค้างกินที่ไปเรื่อยๆ โดยไม่มีทางเข้าถึง
  */
-export async function pruneOrphanPhotos(inUse: Set<string>): Promise<number> {
+export async function pruneOrphanPhotos(inUse: Set<string>, minAgeMs = 0): Promise<number> {
   const stored = await allPhotoIds();
-  const orphans = stored.filter((id) => !inUse.has(id));
+  const orphans = stored.filter((id) => !inUse.has(id) && Date.now() - takenAt(id) >= minAgeMs);
   await Promise.all(orphans.map((id) => deletePhoto(id)));
   return orphans.length;
 }

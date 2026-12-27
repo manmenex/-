@@ -67,6 +67,86 @@ export interface ParseResult {
 
 const isArray = (value: unknown): value is unknown[] => Array.isArray(value);
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !isArray(value);
+
+const isAdjustment = (value: unknown) =>
+  isRecord(value) &&
+  ['none', 'percent', 'amount'].includes(String(value.mode)) &&
+  Number.isFinite(value.value);
+
+const isNumberMap = (value: unknown) =>
+  isRecord(value) && Object.values(value).every((entry) => Number.isFinite(entry));
+
+const isAmount = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0;
+
+/** อัตราที่ยังกรอกไม่ครบเป็น 0 ได้ แต่ห้ามติดลบหรือเป็นทศนิยม */
+const isRate = (value: unknown) => isRecord(value) && isAmount(value.from) && isAmount(value.to);
+
+function isSplit(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  switch (value.mode) {
+    case 'personal':
+      return typeof value.memberId === 'string';
+    case 'equal':
+      return isArray(value.memberIds);
+    case 'byUnit':
+      return isNumberMap(value.units);
+    case 'byRatio':
+      return isNumberMap(value.ratios);
+    case 'excluded':
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * ไฟล์ที่โครงสร้างขาด ถ้าปล่อยเข้าไปหน้าทริปจะเปิดไม่ขึ้นเลย
+ * แล้วลบทริปนั้นทิ้งก็ไม่ได้ เพราะปุ่มลบอยู่ข้างใน จึงต้องกันตั้งแต่ตรงนี้
+ */
+export function findBrokenRecord(file: Record<string, unknown[]>): string | null {
+  for (const key of ['trips', 'members', 'bills', 'settlements', 'waivers']) {
+    if (!file[key].every((entry) => isRecord(entry) && typeof entry.id === 'string')) {
+      return `ไฟล์นี้มีข้อมูลเสียในส่วน "${key}"`;
+    }
+  }
+  for (const trip of file.trips as Record<string, unknown>[]) {
+    const rates = isRecord(trip.rates) ? Object.values(trip.rates) : [];
+    if (!rates.every(isRate)) return `ทริป "${trip.name ?? '-'}" มีอัตราแลกเปลี่ยนที่ใช้ไม่ได้`;
+    if (!isArray(trip.memberIds)) return `ทริป "${trip.name ?? '-'}" ไม่มีรายชื่อสมาชิก`;
+  }
+  for (const bill of file.bills as Record<string, unknown>[]) {
+    const items = bill.items;
+    const payers = bill.payers;
+    const ok =
+      typeof bill.title === 'string' &&
+      typeof bill.date === 'string' &&
+      isArray(items) &&
+      items.every(
+        (item) => isRecord(item) && typeof item.name === 'string' &&
+          isAmount(item.unitPrice) &&
+          Number.isSafeInteger(item.quantity) &&
+          Number(item.quantity) >= 1 &&
+          isSplit(item.split),
+      ) &&
+      isArray(payers) &&
+      payers.every((payer) => isRecord(payer) && isAmount(payer.amount)) &&
+      isAdjustment(bill.discount) &&
+      isAdjustment(bill.serviceCharge) &&
+      isAdjustment(bill.vat) &&
+      isAmount(bill.statedTotal) &&
+      (bill.exchangeRate === undefined || isRate(bill.exchangeRate));
+    if (!ok) return `บิล "${bill.title ?? '-'}" มีข้อมูลไม่ครบหรือผิดรูปแบบ`;
+  }
+  for (const key of ['settlements', 'waivers']) {
+    for (const entry of file[key] as Record<string, unknown>[]) {
+      if (!isAmount(entry.amount) || entry.amount === 0) return 'มีรายการคืนเงินที่ยอดใช้ไม่ได้';
+    }
+  }
+  return null;
+}
+
 export function parse(json: string): ParseResult {
   let raw: unknown;
   try {
@@ -97,15 +177,19 @@ export function parse(json: string): ParseResult {
 
   const bills = file.bills as Bill[];
   for (const bill of bills) {
+    if (!isRecord(bill) || (bill.items !== undefined && !isArray(bill.items))) continue;
     if (!Number.isInteger(bill.statedTotal)) {
       return { error: `บิล "${bill.title ?? '-'}" มียอดที่ไม่ใช่จำนวนเต็มสตางค์` };
     }
     for (const item of bill.items ?? []) {
-      if (!Number.isInteger(item.unitPrice)) {
+      if (isRecord(item) && !Number.isInteger(item.unitPrice)) {
         return { error: `รายการ "${item.name ?? '-'}" มีราคาที่ไม่ใช่จำนวนเต็มสตางค์` };
       }
     }
   }
+
+  const broken = findBrokenRecord(file as Record<string, unknown[]>);
+  if (broken) return { error: broken };
 
   const photos =
     file.photos && typeof file.photos === 'object' && !isArray(file.photos)
@@ -124,7 +208,13 @@ export function parse(json: string): ParseResult {
   };
 }
 
-/** รวมข้อมูลที่ import เข้ากับของเดิม โดยของที่ id ซ้ำให้ของใหม่ทับ */
+/**
+ * รวมข้อมูลที่ import เข้ากับของเดิม
+ *
+ * id ซ้ำให้ของที่บันทึกทีหลังชนะ ไม่รู้เวลาทั้งคู่ถึงให้ไฟล์ที่นำเข้าทับ
+ * ส่วนรายชื่อสมาชิกของทริปต้องรวมกัน ห้ามทับ ไม่งั้นนำไฟล์เก่าเข้า
+ * คนที่เพิ่มมาทีหลังจะหายจากรายชื่อ ทั้งที่บิลที่เขาจ่ายยังนับอยู่
+ */
 export function mergeData(current: AppData, incoming: AppData): AppData {
   const mergeList = <T extends { id: string }>(a: T[], b: T[]): T[] => {
     const byId = new Map<string, T>();
@@ -132,10 +222,21 @@ export function mergeData(current: AppData, incoming: AppData): AppData {
     for (const entry of b) byId.set(entry.id, entry);
     return [...byId.values()];
   };
+  const older = new Map(current.trips.map((trip) => [trip.id, trip]));
+  const trips = incoming.trips.map((trip) => {
+    const before = older.get(trip.id);
+    if (!before) return trip;
+    return { ...trip, memberIds: [...new Set([...before.memberIds, ...trip.memberIds])] };
+  });
+  const saved = new Map(current.bills.map((bill) => [bill.id, bill]));
+  const bills = incoming.bills.filter((bill) => {
+    const before = saved.get(bill.id);
+    return !before?.updatedAt || (bill.updatedAt ?? '') >= before.updatedAt;
+  });
   return {
-    trips: mergeList(current.trips, incoming.trips),
+    trips: mergeList(current.trips, trips),
     members: mergeList(current.members, incoming.members),
-    bills: mergeList(current.bills, incoming.bills),
+    bills: mergeList(current.bills, bills),
     settlements: mergeList(current.settlements, incoming.settlements),
     waivers: mergeList(current.waivers, incoming.waivers),
   };

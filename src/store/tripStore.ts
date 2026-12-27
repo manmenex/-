@@ -16,6 +16,8 @@ import { type AppData, type PhotoBundle, mergeData, parse, photoIdsOf, serialize
 import { clearPhotos, loadPhoto, pruneOrphanPhotos, savePhoto } from './photos';
 import { blobToDataUrl, dataUrlToBlob } from '../lib/image';
 import { newId, todayISO } from './ids';
+import { useStorageStatus } from './storageStatus';
+import { withoutMember } from '../lib/remapBill';
 
 /** draft ของบิลที่กำลังกรอกค้างไว้ — ปิดแอปกลางคันแล้วต้องไม่หาย */
 export interface BillDraft {
@@ -24,6 +26,9 @@ export interface BillDraft {
   billId?: string;
   step: number;
   bill: Bill;
+  /** แก้ยอดบนบิลเองแล้ว ห้ามให้ยอดวิ่งตามรายการอีก (ร่างเก่าไม่มีค่านี้) */
+  totalTouched?: boolean;
+  multiPayer?: boolean;
   updatedAt: string;
 }
 
@@ -63,8 +68,11 @@ export interface TripState {
 
   addSettlement: (input: NewSettlement) => string;
   deleteSettlement: (settlementId: string) => void;
+  /** ใส่รายการที่เพิ่งลบกลับคืน ใช้กับปุ่มเลิกทำ */
+  restoreSettlement: (settlement: Settlement) => void;
   addWaiver: (input: NewWaiver) => string;
   deleteWaiver: (waiverId: string) => void;
+  restoreWaiver: (waiver: Waiver) => void;
 
   saveDraft: (draft: BillDraft) => void;
   clearDraft: (key: string) => void;
@@ -102,21 +110,43 @@ export interface NewWaiver {
 const hasIndexedDB = typeof indexedDB !== 'undefined';
 const memoryStore = new Map<string, string>();
 
+/** ค่าที่อยู่ในดิสก์ล่าสุดเท่าที่รู้ เหมือนเดิมก็ไม่ต้องเขียนซ้ำ */
+let lastSeen: string | null = null;
+
+/**
+ * แอปที่ติดตั้งไว้กับแท็บเบราว์เซอร์ใช้ข้อมูลก้อนเดียวกัน
+ * ถ้าไม่บอกกัน หน้าต่างที่เปิดค้างจะเขียนข้อมูลเก่าทับของที่เพิ่งเพิ่มจากอีกหน้าต่าง
+ */
+const channel =
+  hasIndexedDB && typeof BroadcastChannel !== 'undefined'
+    ? new BroadcastChannel('trip-splitter-changes')
+    : null;
+
 const idbStorage: StateStorage = {
   getItem: async (name) => {
     if (!hasIndexedDB) return memoryStore.get(name) ?? null;
     try {
-      return (await get<string>(name)) ?? null;
-    } catch {
-      return memoryStore.get(name) ?? null;
+      lastSeen = (await get<string>(name)) ?? null;
+      useStorageStatus.setState({ unreadable: false });
+      return lastSeen;
+    } catch (error) {
+      // ห้ามคืน null เด็ดขาด แอปจะนึกว่าเป็นเครื่องใหม่ แล้วเขียนข้อมูลว่างทับของจริง
+      useStorageStatus.setState({ unreadable: true });
+      throw error;
     }
   },
   setItem: async (name, value) => {
     memoryStore.set(name, value);
     if (!hasIndexedDB) return;
+    if (useStorageStatus.getState().unreadable || value === lastSeen) return;
+    lastSeen = value;
     try {
       await set(name, value);
+      channel?.postMessage('changed');
+      if (useStorageStatus.getState().saveFailed) useStorageStatus.setState({ saveFailed: false });
     } catch (error) {
+      lastSeen = null;
+      useStorageStatus.setState({ saveFailed: true });
       console.error('บันทึกลง IndexedDB ไม่สำเร็จ', error);
     }
   },
@@ -244,10 +274,13 @@ export const useTripStore = create<TripState>()(
         const id = newId('mem-');
         setState((state) => {
           const trip = state.trips[tripId];
+          // นับจากจำนวนคนไม่ได้ ลบแล้วเพิ่มใหม่สีจะซ้ำกับคนที่ยังอยู่
+          const seeds = trip.memberIds.map((memberId) => state.members[memberId]?.colorSeed ?? -1);
+          const colorSeed = Math.max(-1, ...seeds) + 1;
           return {
             members: {
               ...state.members,
-              [id]: { id, tripId, name: name.trim(), colorSeed: trip.memberIds.length },
+              [id]: { id, tripId, name: name.trim(), colorSeed },
             },
             trips: { ...state.trips, [tripId]: { ...trip, memberIds: [...trip.memberIds, id] } },
           };
@@ -268,7 +301,8 @@ export const useTripStore = create<TripState>()(
         const usedInBill = Object.values(state.bills).some(
           (bill) =>
             bill.tripId === member.tripId &&
-            (bill.payers.some((payer) => payer.memberId === memberId) ||
+            (bill.treatedBy === memberId ||
+              bill.payers.some((payer) => payer.memberId === memberId) ||
               bill.items.some((item) => splitTouches(item.split, memberId))),
         );
         if (usedInBill) {
@@ -285,6 +319,12 @@ export const useTripStore = create<TripState>()(
         setState((current) => {
           const trip = current.trips[member.tripId];
           return {
+            drafts: Object.fromEntries(
+              Object.entries(current.drafts).map(([key, draft]) => [
+                key,
+                { ...draft, bill: withoutMember(draft.bill, memberId) },
+              ]),
+            ),
             members: dropKey(current.members, memberId),
             trips: {
               ...current.trips,
@@ -300,11 +340,16 @@ export const useTripStore = create<TripState>()(
 
       saveBill: (bill) =>
         setState((state) => ({
-          bills: { ...state.bills, [bill.id]: bill },
+          bills: { ...state.bills, [bill.id]: { ...bill, updatedAt: new Date().toISOString() } },
         })),
 
       deleteBill: (billId) => {
-        setState((state) => ({ bills: dropKey(state.bills, billId) }));
+        setState((state) => ({
+          bills: dropKey(state.bills, billId),
+          drafts: Object.fromEntries(
+            Object.entries(state.drafts).filter(([, draft]) => draft.billId !== billId),
+          ),
+        }));
         void sweepPhotos();
       },
 
@@ -331,9 +376,14 @@ export const useTripStore = create<TripState>()(
       },
 
       deleteSettlement: (settlementId) => {
+        // ยังไม่ลบรูปสลิป เผื่อกดเลิกทำ รอบกวาดตอนเปิดแอปครั้งหน้าจะเก็บให้เอง
         setState((state) => ({ settlements: dropKey(state.settlements, settlementId) }));
-        void sweepPhotos();
       },
+
+      restoreSettlement: (settlement) =>
+        setState((state) => ({
+          settlements: { ...state.settlements, [settlement.id]: settlement },
+        })),
 
       addWaiver: (input) => {
         const id = newId('wai-');
@@ -355,6 +405,9 @@ export const useTripStore = create<TripState>()(
 
       deleteWaiver: (waiverId) =>
         setState((state) => ({ waivers: dropKey(state.waivers, waiverId) })),
+
+      restoreWaiver: (waiver) =>
+        setState((state) => ({ waivers: { ...state.waivers, [waiver.id]: waiver } })),
 
       saveDraft: (draft) =>
         setState((state) => ({
@@ -406,12 +459,19 @@ export const useTripStore = create<TripState>()(
         waivers,
         drafts,
       }),
-      onRehydrateStorage: () => () => {
-        useTripStore.setState({ hydrated: true });
+      onRehydrateStorage: () => (_state, error) => {
+        if (error) {
+          // อ่านไม่ได้หรือข้อมูลเสีย ห้ามไปต่อด้วยข้อมูลว่าง App จะขึ้นหน้าให้ลองใหม่
+          useStorageStatus.setState({ unreadable: true });
+          return;
+        }
+        if (!useTripStore.getState().hydrated) useTripStore.setState({ hydrated: true });
       },
     },
   ),
 );
+
+if (channel) channel.onmessage = () => void useTripStore.persist.rehydrate();
 
 function splitTouches(split: Bill['items'][number]['split'], memberId: string): boolean {
   switch (split.mode) {
@@ -458,23 +518,24 @@ export function photosInUse(state: TripState): Set<string> {
 }
 
 /** ลบรูปที่ไม่มีบิลหรือการโอนใบไหนอ้างถึงแล้ว เรียกหลังลบของและตอนเปิดแอป */
-export async function sweepPhotos(): Promise<number> {
-  return pruneOrphanPhotos(photosInUse(useTripStore.getState()));
+export async function sweepPhotos(minAgeMs = 0): Promise<number> {
+  return pruneOrphanPhotos(photosInUse(useTripStore.getState()), minAgeMs);
 }
 
 async function collectPhotos(ids: Set<string>): Promise<PhotoBundle> {
   const bundle: PhotoBundle = {};
   for (const id of ids) {
-    const blob = await loadPhotoSafely(id);
-    if (blob) bundle[id] = await blobToDataUrl(blob);
+    const dataUrl = await readPhotoSafely(id);
+    if (dataUrl) bundle[id] = dataUrl;
   }
   return bundle;
 }
 
 /** รูปใบเดียวอ่านไม่ได้ ไม่ควรทำให้ export ทั้งไฟล์ล้ม ข้อมูลเงินสำคัญกว่ารูป */
-async function loadPhotoSafely(id: string) {
+async function readPhotoSafely(id: string) {
   try {
-    return await loadPhoto(id);
+    const blob = await loadPhoto(id);
+    return blob && (await blobToDataUrl(blob));
   } catch {
     return undefined;
   }

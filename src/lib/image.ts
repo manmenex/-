@@ -1,4 +1,5 @@
 import { sauvola, toGray, toRgba } from './binarize';
+import { findTilt, flattenLight, needsEnhance, readLight } from './enhance';
 import { detectPaper, searchSize, worthCropping } from './paperEdge';
 import type { CropRect } from './crop';
 
@@ -134,47 +135,94 @@ export function scaleForOcr(width: number, height: number): number {
   return Math.max(1, wanted);
 }
 
-/**
- * เตรียมรูปให้ตัวอ่าน: ครอบตัด ขยาย และตัดขาวดำถ้าสั่ง
- *
- * ครอบตัดเองตรงนี้ ไม่ส่งกรอบไปให้ตัวอ่าน เพราะต้องขยายเฉพาะส่วนที่จะอ่านจริง
- * และถ้าตัดขาวดำ ก็ต้องคิดค่าตัดจากพื้นที่นั้น พื้นหลังมืดรอบใบเสร็จจะได้ไม่ดึงค่าเฉลี่ย
- *
- * ตัดขาวดำออกเป็น PNG ไม่ใช่ JPEG เพราะ JPEG จะใส่ขอบเทาฟุ้งรอบตัวอักษรกลับเข้ามา
- * ซึ่งทำลายสิ่งที่เพิ่งทำไปทั้งหมด
- */
-export async function prepareForOcr(
-  file: Blob,
-  box?: PixelBox,
-  binarize = false,
-): Promise<Blob> {
-  const source = await decode(file);
-  const area = box ?? { left: 0, top: 0, width: source.width, height: source.height };
-  const scale = scaleForOcr(area.width, area.height);
-  const width = Math.round(area.width * scale);
-  const height = Math.round(area.height * scale);
+/** วิธีเตรียมรูป raw = แค่หมุนให้ตรงกับขยาย, flat = เกลี่ยแสงด้วย, binary = ตัดขาวดำ */
+export type PrepStyle = 'raw' | 'flat' | 'binary';
 
+export interface PreparedImage {
+  /** รูปนี้มืดหรือมีเงา ควรลองแบบเกลี่ยแสงก่อน */
+  dim: boolean;
+  render: (style: PrepStyle) => Promise<Blob>;
+}
+
+/** ย่อมาวัดแสงและมุมเอียง ขนาดนี้ยังเห็นบรรทัดชัด แต่เร็วกว่าทำกับรูปเต็มสิบเท่า */
+const PROBE_EDGE = 700;
+
+function drawGray(
+  source: CanvasImageSource,
+  area: PixelBox,
+  width: number,
+  height: number,
+): { canvas: HTMLCanvasElement; pixels: ImageData; context: CanvasRenderingContext2D } {
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
-  const context = canvas.getContext('2d', { willReadFrequently: binarize });
+  const context = canvas.getContext('2d', { willReadFrequently: true });
   if (!context) throw new Error('เครื่องนี้วาดรูปลง canvas ไม่ได้');
-
   context.imageSmoothingQuality = 'high';
   context.drawImage(source, area.left, area.top, area.width, area.height, 0, 0, width, height);
-  if ('close' in source && typeof source.close === 'function') source.close();
+  return { canvas, context, pixels: context.getImageData(0, 0, width, height) };
+}
 
-  if (binarize) {
-    const pixels = context.getImageData(0, 0, width, height);
-    const binary = sauvola(toGray(pixels.data, width, height));
-    // เขียนทับลงก้อนเดิม ไม่สร้าง ImageData ใหม่ จะได้ไม่ต้องยุ่งกับชนิดบัฟเฟอร์
-    pixels.data.set(toRgba(binary));
-    context.putImageData(pixels, 0, 0);
+/**
+ * เตรียมรูปให้ตัวอ่าน: ครอบตัด หมุนให้ตรง ขยาย และปรับแสงตามแบบที่สั่ง
+ *
+ * ครอบตัดเองตรงนี้ ไม่ส่งกรอบไปให้ตัวอ่าน เพราะต้องขยายเฉพาะส่วนที่จะอ่านจริง
+ * และค่าแสงต้องคิดจากพื้นที่นั้น โต๊ะมืดรอบใบเสร็จจะได้ไม่ดึงค่าเฉลี่ย
+ *
+ * แบบที่ปรับแสงออกเป็น PNG ไม่ใช่ JPEG เพราะ JPEG จะใส่ขอบเทาฟุ้งรอบตัวอักษร
+ * กลับเข้ามา ซึ่งทำลายสิ่งที่เพิ่งทำไปทั้งหมด
+ */
+export async function prepareForOcr(file: Blob, box?: PixelBox): Promise<PreparedImage> {
+  const source = await decode(file);
+  const area = box ?? { left: 0, top: 0, width: source.width, height: source.height };
+
+  const small = fitWithin(area.width, area.height, PROBE_EDGE);
+  const probe = drawGray(source, area, small.width, small.height).pixels;
+  const gray = toGray(probe.data, small.width, small.height);
+  const light = readLight(gray);
+  // หามุมจากรูปที่เกลี่ยแสงแล้วเสมอ รูปมืดไม่มีเส้นไหนเข้มพอให้จับ
+  const tilt = findTilt(flattenLight(gray, light));
+
+  const scale = scaleForOcr(area.width, area.height);
+  const width = Math.round(area.width * scale);
+  const height = Math.round(area.height * scale);
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  if (!context) throw new Error('เครื่องนี้วาดรูปลง canvas ไม่ได้');
+  context.imageSmoothingQuality = 'high';
+  if (tilt !== 0) {
+    // มุมที่โผล่มาหลังหมุนต้องสีเดียวกับกระดาษ ไม่งั้นขอบดำจะถูกอ่านเป็นตัวอักษร
+    const paper = Math.round(light.paper);
+    context.fillStyle = `rgb(${paper},${paper},${paper})`;
+    context.fillRect(0, 0, width, height);
+    context.translate(width / 2, height / 2);
+    context.rotate((-tilt * Math.PI) / 180);
+    context.translate(-width / 2, -height / 2);
   }
+  context.drawImage(source, area.left, area.top, area.width, area.height, 0, 0, width, height);
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  if ('close' in source && typeof source.close === 'function') source.close();
+  const upright = context.getImageData(0, 0, width, height);
 
-  const blob = await toBlob(canvas, binarize ? 1 : 0.9, binarize ? 'image/png' : 'image/jpeg');
-  if (!blob) throw new Error('เตรียมรูปให้ตัวอ่านไม่สำเร็จ');
-  return blob;
+  return {
+    dim: needsEnhance(light),
+    render: async (style) => {
+      if (style === 'raw') {
+        context.putImageData(upright, 0, 0);
+      } else {
+        const full = toGray(upright.data, width, height);
+        const done = style === 'binary' ? sauvola(full) : flattenLight(full);
+        const pixels = context.createImageData(width, height);
+        pixels.data.set(toRgba(done));
+        context.putImageData(pixels, 0, 0);
+      }
+      const blob = await toBlob(canvas, 0.92, style === 'raw' ? 'image/jpeg' : 'image/png');
+      if (!blob) throw new Error('เตรียมรูปให้ตัวอ่านไม่สำเร็จ');
+      return blob;
+    },
+  };
 }
 
 /** ย่อ + บีบอัดเป็น JPEG พร้อมเก็บ */

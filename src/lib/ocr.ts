@@ -1,7 +1,13 @@
 import { parseBaht } from '../core/money';
-import { MIN_CONFIDENCE, parseReceipt, type ParsedReceipt, type ReceiptLine } from './receipt';
+import {
+  MIN_CONFIDENCE,
+  fillMissingLines,
+  parseReceipt,
+  type ParsedReceipt,
+  type ReceiptLine,
+} from './receipt';
 import { isFullCrop, toPixels, type CropRect } from './crop';
-import { prepareForOcr, scaleForOcr, type PixelBox } from './image';
+import { prepareForOcr, type PixelBox, type PrepStyle } from './image';
 import type { Money } from '../core/types';
 
 /**
@@ -172,73 +178,82 @@ async function rectangleFor(image: Blob, crop?: CropRect) {
  */
 export async function readReceipt(image: Blob, crop?: CropRect): Promise<ParsedReceipt> {
   const worker = await getWorker('receipt');
-  const box = await pixelBoxFor(image, crop);
-
-  let best = await readOnce(worker, image, box, false, PAGE_MODES[0]);
-  if (settled(best)) return best;
+  const prepared = await prepareForOcr(image, await pixelBoxFor(image, crop));
 
   /**
-   * ยอดยังไม่ตรง ลองโหมดแบ่งหน้าอื่น
+   * ลำดับที่จะลองอ่าน หยุดทันทีที่ได้ผลซึ่งยอดบวกลงตัว
    *
-   * วัดจากใบจริงสองใบ ไม่มีโหมดไหนดีที่สุดกับทั้งคู่:
-   * ใบ Thong-Urai โหมด 4 ได้ 5 รายการยอดตรง ส่วนโหมดเดิมได้ 7 รายการยอดไม่ตรง
-   * ใบ Day by Day โหมด 4 กลับเหลือ 2 รายการ แต่โหมด 11 ได้ครบ 11 ยอดตรง
-   * จึงลองทีละโหมดแล้วให้คะแนนเทียบกัน ไม่ได้เลือกโหมดใดโหมดหนึ่งตายตัว
+   * ไม่มีโหมดไหนดีที่สุดกับทุกใบ วัดจากใบจริงสองใบ: ใบ Thong-Urai โหมด 4
+   * ได้ยอดตรง ส่วนใบ Day by Day โหมด 4 เหลือ 2 รายการ แต่โหมด 11 ได้ครบ
+   * แบบเกลี่ยแสงขึ้นก่อนเฉพาะรูปมืด เพราะรูปที่ถ่ายมาดีอยู่แล้วไม่ต้องแตะ
+   *
+   * โหมด 6 = ทั้งรูปเป็นบล็อกเดียว, 4 = คอลัมน์เดียวตัวอักษรหลายขนาด, 11 = กระจาย
    */
-  for (const mode of PAGE_MODES.slice(1)) {
-    const next = await readOnce(worker, image, box, false, mode);
-    if (scoreParse(next) > scoreParse(best)) best = next;
-    if (settled(best)) return best;
-  }
+  const first: PrepStyle = prepared.dim ? 'flat' : 'raw';
+  const second: PrepStyle = prepared.dim ? 'raw' : 'flat';
+  const attempts: [PrepStyle, PageMode][] = [
+    [first, '6'],
+    [first, '11'],
+    [second, '6'],
+    [first, '4'],
+  ];
 
-  /**
-   * ยังไม่ได้เรื่อง และอ่านมาไม่ชัดด้วย ลองรูปขาวดำเป็นไม้สุดท้าย
-   * ไม่เอามาเป็นทางหลักเพราะวัดแล้วมันทำรูปที่ถ่ายมาดีแย่ลงชัดเจน
-   */
-  if (best.confidence < MIN_CONFIDENCE) {
-    try {
-      const binarized = await readOnce(worker, image, box, true, PAGE_MODES[0]);
-      if (scoreParse(binarized) > scoreParse(best)) best = binarized;
-    } catch {
-      // เครื่องไหนทำ canvas ไม่ได้ ก็ใช้ผลที่มีอยู่ ดีกว่าไม่ได้อะไรเลย
+  const blobs = new Map<PrepStyle, Promise<Blob>>();
+  const read = async (style: PrepStyle, mode: PageMode) => {
+    if (!blobs.has(style)) blobs.set(style, prepared.render(style));
+    await worker.setParameters({ tessedit_pageseg_mode: mode as never });
+    const { data } = await worker.recognize(await blobs.get(style)!, {}, { text: true, blocks: true });
+    return linesOf(data);
+  };
+
+  let best: ParsedReceipt | null = null;
+  let main: ReceiptLine[] = [];
+  const consider = (lines: ReceiptLine[]) => {
+    const next = parseReceipt(lines);
+    if (!best || scoreParse(next) > scoreParse(best)) best = next;
+    return settled(best);
+  };
+  for (const [style, mode] of attempts) {
+    const lines = await read(style, mode);
+    if (consider(lines)) {
+      if (mode === '11' || !totalOnly(best!)) return best!;
+      return doubleCheck(best!, fillMissingLines(lines, await read(style, '11')));
+    }
+    if (mode === '11') {
+      if (consider(fillMissingLines(main, lines))) return best!;
+      // สองแบบแล้วยังไม่ได้เรื่อง รูปเสียเกินอ่าน ลองต่อก็แค่ให้ผู้ใช้รอนานขึ้น
+      if (best!.confidence < HOPELESS) break;
+    } else if (main.length === 0) {
+      main = lines;
     }
   }
-
-  return best;
+  // ไม้สุดท้าย ไม่เอาขึ้นก่อนเพราะวัดแล้วมันทำรูปที่ถ่ายมาดีแย่ลงชัดเจน
+  if (best!.confidence < MIN_CONFIDENCE) consider(await read('binary', '6'));
+  return best!;
 }
 
+/** ยอดลงตัวโดยไม่เห็นค่าธรรมเนียมหรือส่วนลดเลย */
+const totalOnly = (parsed: ParsedReceipt) =>
+  parsed.serviceCharge === undefined && parsed.vat === undefined && parsed.discount === undefined;
+
 /**
- * โหมดแบ่งหน้าที่จะไล่ลอง เรียงตามลำดับที่ใช้
- *
- * 6 = ถือทั้งรูปเป็นบล็อกข้อความเดียว (ค่าที่ใช้มาตลอด ตั้งไว้ชัดๆ จะได้ไม่ขึ้นกับค่าตั้งต้นของตัวอ่าน)
- * 4 = คอลัมน์เดียวที่ตัวอักษรขนาดไม่เท่ากัน
- * 11 = ข้อความกระจายเป็นหย่อมๆ ไม่เป็นย่อหน้า
+ * บวกลงตัวกับ "ยอดรวม" แล้ว แต่บรรทัดค่าบริการข้างล่างอาจหลุดไปทั้งบรรทัด
+ * แบบนั้นยอดจะขาดไปโดยที่ทุกอย่างดูถูกต้อง จึงมองซ้ำอีกรอบก่อนยืนยัน
  */
-const PAGE_MODES = ['6', '4', '11'] as const;
+function doubleCheck(first: ParsedReceipt, lines: ReceiptLine[]): ParsedReceipt {
+  const second = parseReceipt(lines);
+  if (second.total === first.total) return first;
+  return second.reconciled ? second : { ...first, reconciled: false };
+}
+
+/** ความมั่นใจต่ำกว่านี้หลังลองสองแบบ คือแทบไม่เห็นตัวหนังสือ */
+const HOPELESS = 50;
+
+type PageMode = '6' | '4' | '11';
 
 /** ได้ผลที่ดีพอจะหยุดหาแล้ว ไม่ต้องเสียเวลาอ่านซ้ำอีก */
 function settled(parsed: ParsedReceipt): boolean {
   return convincing(parsed) && parsed.reconciled;
-}
-
-/**
- * อ่านหนึ่งรอบ โดยเตรียมรูปก่อนถ้าจำเป็น
- *
- * รูปที่ไม่ได้ครอบตัดและใหญ่พออยู่แล้ว ส่งให้ตัวอ่านตรงๆ
- * จะได้ไม่ต้องถอดรหัสแล้วเข้ารหัสรูปใหม่โดยไม่ได้อะไรขึ้นมา
- */
-async function readOnce(
-  worker: Awaited<ReturnType<typeof getWorker>>,
-  image: Blob,
-  box: PixelBox & { whole: boolean },
-  binarize: boolean,
-  mode: (typeof PAGE_MODES)[number],
-): Promise<ParsedReceipt> {
-  const asIs = !binarize && box.whole && scaleForOcr(box.width, box.height) === 1;
-  const source = asIs ? image : await prepareForOcr(image, box, binarize);
-  await worker.setParameters({ tessedit_pageseg_mode: mode as never });
-  const { data } = await worker.recognize(source, {}, { text: true, blocks: true });
-  return parseReceipt(linesOf(data));
 }
 
 /** น้อยกว่านี้ยังดูไม่ออกว่าอ่านได้จริงหรือฟลุก */
@@ -277,14 +292,14 @@ export function scoreParse(parsed: ParsedReceipt): number {
   return (trusted ? 1000 : 0) + Math.min(named, 30) * 10 + parsed.confidence / 10;
 }
 
-/** กรอบครอบตัดเป็นพิกเซล พร้อมบอกว่ามันคือทั้งรูปหรือเปล่า */
-async function pixelBoxFor(image: Blob, crop?: CropRect): Promise<PixelBox & { whole: boolean }> {
+/** กรอบครอบตัดเป็นพิกเซล */
+async function pixelBoxFor(image: Blob, crop?: CropRect): Promise<PixelBox> {
   const bitmap = await createImageBitmap(image);
   try {
     if (isFullCrop(crop) || !crop) {
-      return { left: 0, top: 0, width: bitmap.width, height: bitmap.height, whole: true };
+      return { left: 0, top: 0, width: bitmap.width, height: bitmap.height };
     }
-    return { ...toPixels(crop, bitmap.width, bitmap.height), whole: false };
+    return toPixels(crop, bitmap.width, bitmap.height);
   } finally {
     bitmap.close();
   }
@@ -299,7 +314,7 @@ async function pixelBoxFor(image: Blob, crop?: CropRect): Promise<PixelBox & { w
  */
 function linesOf(data: { blocks?: unknown }): ReceiptLine[] {
   const lines: ReceiptLine[] = [];
-  type Box = { x0?: number; x1?: number; y0?: number };
+  type Box = { x0?: number; x1?: number; y0?: number; y1?: number };
   type Word = { text?: string; bbox?: Box };
   type Line = { text?: string; bbox?: Box; words?: Word[]; confidence?: number };
   type Para = { lines?: Line[] };
@@ -316,7 +331,10 @@ function linesOf(data: { blocks?: unknown }): ReceiptLine[] {
             x1: word.bbox?.x1 ?? 0,
           }))
           .filter((word) => word.text);
-        lines.push({ text, y: line.bbox?.y0 ?? lines.length, words, confidence: line.confidence });
+        // ใช้กึ่งกลางบรรทัด ตัวไทยกับตัวเลขสูงไม่เท่ากัน ขอบบนของบรรทัดเดียวกันจึงต่างกันมาก
+        const top = line.bbox?.y0 ?? lines.length;
+        const height = Math.max(0, (line.bbox?.y1 ?? top) - top);
+        lines.push({ text, y: top + height / 2, height, words, confidence: line.confidence });
       }
     }
   }

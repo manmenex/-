@@ -1,6 +1,6 @@
 import { computeBillShares, type BillComputation } from './computeBill';
-import { HOME_CURRENCY, currencyOf, isUsableRate } from './currency';
-import { formatBaht, sumMoney } from './money';
+import { HOME_CURRENCY, currencyOf, formatMoney, isUsableRate } from './currency';
+import { sumMoney } from './money';
 import { participantsOf } from './splitItems';
 import type { Bill, Member, Money, Settlement, Waiver } from './types';
 
@@ -41,7 +41,9 @@ export function validateBill(
   if (bill.items.length === 0) {
     issues.push({ severity: 'error', field: 'items', message: 'บิลนี้ยังไม่มีรายการ' });
   }
-  if (bill.statedTotal <= 0) {
+  if (!Number.isSafeInteger(bill.statedTotal)) {
+    issues.push({ severity: 'error', field: 'total', message: 'ยอดบนบิลไม่ใช่จำนวนเงินที่ใช้ได้' });
+  } else if (bill.statedTotal <= 0) {
     issues.push({ severity: 'error', field: 'total', message: 'ยอดบนบิลต้องมากกว่า 0' });
   }
 
@@ -91,7 +93,7 @@ export function validateBill(
       }
     }
     if (item.split.mode === 'byUnit') {
-      const assigned = sumMoney(Object.values(item.split.units));
+      const assigned = Object.values(item.split.units).reduce((total, units) => total + units, 0);
       if (assigned !== item.quantity) {
         issues.push({
           severity: 'error',
@@ -104,7 +106,7 @@ export function validateBill(
   }
 
   // กฎ: sum(payers.amount) ต้องเท่ากับ statedTotal เสมอ
-  const paidTotal = sumMoney(bill.payers.map((payer) => payer.amount));
+  const paidTotal = bill.payers.reduce((total, payer) => total + payer.amount, 0);
   if (bill.payers.length === 0) {
     issues.push({ severity: 'error', field: 'payers', message: 'ยังไม่ได้ระบุว่าใครจ่ายให้ร้าน' });
   } else if (paidTotal !== bill.statedTotal) {
@@ -114,8 +116,8 @@ export function validateBill(
       field: 'payers',
       message:
         gap > 0
-          ? `ยอดที่ระบุว่าใครจ่ายยังขาดอีก ${formatBaht(gap)} จาก ${formatBaht(bill.statedTotal)}`
-          : `ยอดที่ระบุว่าใครจ่ายเกินมา ${formatBaht(-gap)} จาก ${formatBaht(bill.statedTotal)}`,
+          ? `ยอดที่ระบุว่าใครจ่ายยังขาดอีก ${formatMoney(gap, bill.currency)} จาก ${formatMoney(bill.statedTotal, bill.currency)}`
+          : `ยอดที่ระบุว่าใครจ่ายเกินมา ${formatMoney(-gap, bill.currency)} จาก ${formatMoney(bill.statedTotal, bill.currency)}`,
     });
   }
   for (const payer of bill.payers) {
@@ -176,7 +178,7 @@ export function validateSettlement(
   if (settlement.fromMemberId === settlement.toMemberId) {
     issues.push({ severity: 'error', field: 'members', message: 'โอนให้ตัวเองไม่ได้' });
   }
-  if (settlement.amount <= 0) {
+  if (!Number.isSafeInteger(settlement.amount) || settlement.amount <= 0) {
     issues.push({ severity: 'error', field: 'amount', message: 'จำนวนเงินต้องมากกว่า 0' });
   }
   return issues;

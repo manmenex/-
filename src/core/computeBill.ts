@@ -1,5 +1,5 @@
-import { HOME_CURRENCY, isUsableRate, toHome } from './currency';
-import { allocateTo, formatBaht, percentOf, sumMoney, sumShares } from './money';
+import { HOME_CURRENCY, currencyOf, formatMoney, isUsableRate, toHome } from './currency';
+import { MoneyError, allocateTo, percentOf, sumMoney, sumShares } from './money';
 import { SplitError, lineTotalOf, splitAllItems, type ItemsBreakdown } from './splitItems';
 import type { Adjustment, Bill, Member, Money } from './types';
 
@@ -12,6 +12,10 @@ import type { Adjustment, Bill, Member, Money } from './types';
 /** ส่วนต่างไม่เกินเท่านี้ถือว่าเป็นเศษปัดปกติ ปรับให้อัตโนมัติได้ (สตางค์) */
 export const ROUNDING_TOLERANCE: Money = 5;
 
+/** สกุลที่ไม่มีทศนิยมไม่มีเศษให้ปัด 5 หน่วยย่อยคือ 5 เยนเต็มๆ ไม่ใช่เศษสตางค์ */
+export const toleranceFor = (currency: string | undefined): Money =>
+  currencyOf(currency).decimals === 0 ? 0 : ROUNDING_TOLERANCE;
+
 export type BillStatus = 'ok' | 'rounded' | 'mismatch' | 'invalid';
 
 export interface BillIssue {
@@ -21,6 +25,8 @@ export interface BillIssue {
     | 'payersMismatch'
     | 'unknownMember'
     | 'negativeShare'
+    | 'discountTooBig'
+    | 'badNumber'
     | 'missingRate'
     | 'noParticipants'
     | 'unknownTreater';
@@ -97,20 +103,63 @@ function weightsFrom(shares: Record<string, Money>): Record<string, number> {
 function pickRoundingTarget(
   shares: Record<string, Money>,
   preferred: string | undefined,
+  difference: Money,
 ): string | undefined {
-  if (preferred && preferred in shares) return preferred;
+  // คนที่ระบุไว้มียอดน้อยกว่าเศษที่ต้องหัก จะติดลบ ให้ไปลงที่คนยอดสูงสุดแทน
+  if (preferred && preferred in shares && shares[preferred] + difference >= 0) return preferred;
   const ids = Object.keys(shares).sort();
   if (ids.length === 0) return undefined;
   return ids.reduce((best, id) => (shares[id] > shares[best] ? id : best), ids[0]);
 }
 
+/** ยอมรับส่วนต่างไว้ และเป็นส่วนต่างก้อนเดิมที่เคยกดยอมรับ */
+export function acceptsDifference(
+  bill: Pick<Bill, 'acceptedDifference' | 'acceptedAmount'>,
+  difference: Money,
+): boolean {
+  if (!bill.acceptedDifference) return false;
+  return bill.acceptedAmount === undefined || bill.acceptedAmount === difference;
+}
+
+const signed = (amount: Money, currency?: string) =>
+  `${amount > 0 ? '+' : ''}${formatMoney(amount, currency)}`;
+
+function invalid(bill: Bill, issue: BillIssue): BillComputation {
+  return {
+    status: 'invalid',
+    ok: false,
+    shares: {},
+    localShares: {},
+    homeTotal: 0,
+    currency: bill.currency ?? HOME_CURRENCY,
+    issues: [issue],
+    audit: emptyAudit(bill),
+  };
+}
+
+/**
+ * คำนวณบิล โดยไม่โยน error ออกไปถึงหน้าจอ
+ * บิลใบเดียวที่ตัวเลขเพี้ยน (เช่นมาจากไฟล์ที่แก้มือ) ต้องไม่ทำให้ทั้งทริปเปิดไม่ได้
+ */
 export function computeBillShares(
   bill: Bill,
   members: Member[] = [],
   options: ComputeOptions = {},
 ): BillComputation {
+  try {
+    return computeUnsafe(bill, members, options);
+  } catch (error) {
+    if (!(error instanceof MoneyError)) throw error;
+    return invalid(bill, { code: 'badNumber', message: `ตัวเลขในบิลคำนวณไม่ได้: ${error.message}` });
+  }
+}
+
+function computeUnsafe(
+  bill: Bill,
+  members: Member[],
+  options: ComputeOptions,
+): BillComputation {
   const issues: BillIssue[] = [];
-  const acceptDifference = options.acceptDifference ?? bill.acceptedDifference ?? false;
 
   // ── Step 1: กระจายรายการ ───────────────────────────────────────────────
   let breakdown: ItemsBreakdown;
@@ -118,16 +167,7 @@ export function computeBillShares(
     breakdown = splitAllItems(bill.items);
   } catch (error) {
     if (error instanceof SplitError) {
-      return {
-        status: 'invalid',
-        ok: false,
-        shares: {},
-        localShares: {},
-        homeTotal: 0,
-        currency: bill.currency ?? HOME_CURRENCY,
-        issues: [{ code: 'itemSplit', message: error.message, itemId: error.itemId }],
-        audit: emptyAudit(bill),
-      };
+      return invalid(bill, { code: 'itemSplit', message: error.message, itemId: error.itemId });
     }
     throw error;
   }
@@ -142,8 +182,27 @@ export function computeBillShares(
     runningByMember: { ...running },
   });
 
+  // ไม่มีใครกินอะไรเลยแต่มีค่าบริการ ไม่รู้จะเฉลี่ยให้ใคร
+  const hasFee = [bill.discount, bill.serviceCharge, bill.vat].some(
+    (fee) => fee.mode === 'amount' && !fee.included && fee.value !== 0,
+  );
+  if (hasFee && Object.keys(running).length === 0) {
+    return invalid(bill, {
+      code: 'noParticipants',
+      message: 'มีส่วนลดหรือค่าธรรมเนียม แต่ยังไม่มีรายการที่ระบุว่าใครกิน',
+    });
+  }
+
   // ── Step 2: ส่วนลด (กระจายตามสัดส่วนยอดรายการของแต่ละคน) ───────────────
   const discountAmount = adjustmentAmount(bill.discount, breakdown.subtotal);
+  if (Math.abs(discountAmount) > breakdown.subtotal) {
+    return invalid(bill, {
+      code: 'discountTooBig',
+      message:
+        `ส่วนลด ${formatMoney(Math.abs(discountAmount), bill.currency)} มากกว่ายอดรายการ ` +
+        `${formatMoney(breakdown.subtotal, bill.currency)}`,
+    });
+  }
   let discountTotal = 0;
   if (discountAmount !== 0) {
     const delta = allocateTo(-Math.abs(discountAmount), weightsFrom(running));
@@ -200,6 +259,7 @@ export function computeBillShares(
   // ── Step 5: ตรวจสอบและปรับเศษ ─────────────────────────────────────────
   const computedTotal = sumShares(running);
   const difference = bill.statedTotal - computedTotal;
+  const acceptDifference = options.acceptDifference ?? acceptsDifference(bill, difference);
 
   const audit: BillAudit = {
     steps,
@@ -228,14 +288,14 @@ export function computeBillShares(
   let status: BillStatus = 'ok';
 
   if (difference !== 0) {
-    const withinTolerance = Math.abs(difference) <= ROUNDING_TOLERANCE;
+    const withinTolerance = Math.abs(difference) <= toleranceFor(bill.currency);
 
     if (!withinTolerance && !acceptDifference) {
       issues.push({
         code: 'totalMismatch',
         message:
-          `ยอดรวมรายคนได้ ${formatBaht(computedTotal)} แต่บิลระบุ ${formatBaht(bill.statedTotal)} — ` +
-          `ตรวจดูราคารายการอีกครั้ง หรือกดยอมรับส่วนต่าง ${formatBaht(Math.abs(difference))}`,
+          `ยอดรวมรายคนได้ ${formatMoney(computedTotal, bill.currency)} แต่บิลระบุ ${formatMoney(bill.statedTotal, bill.currency)} — ` +
+          `ตรวจดูราคารายการอีกครั้ง หรือกดยอมรับส่วนต่าง ${formatMoney(Math.abs(difference), bill.currency)}`,
         detail: {
           computed: computedTotal,
           statedTotal: bill.statedTotal,
@@ -254,11 +314,11 @@ export function computeBillShares(
       };
     }
 
-    const target = pickRoundingTarget(running, bill.roundingTargetId);
+    const target = pickRoundingTarget(running, bill.roundingTargetId, difference);
     if (!target) {
       issues.push({
         code: 'noParticipants',
-        message: `บิลนี้ยังไม่มีใครรับผิดชอบรายการ แต่ระบุยอด ${formatBaht(bill.statedTotal)}`,
+        message: `บิลนี้ยังไม่มีใครรับผิดชอบรายการ แต่ระบุยอด ${formatMoney(bill.statedTotal, bill.currency)}`,
         detail: { computed: computedTotal, statedTotal: bill.statedTotal, difference },
       });
       return {
@@ -282,8 +342,8 @@ export function computeBillShares(
       deltaByMember: { [target]: difference },
       runningByMember: { ...running },
       note: withinTolerance
-        ? `ปรับ ${formatBaht(difference, { sign: true })} ให้ตรงกับยอดบนบิล`
-        : `ผู้ใช้ยอมรับส่วนต่าง ${formatBaht(difference, { sign: true })}`,
+        ? `ปรับ ${signed(difference, bill.currency)} ให้ตรงกับยอดบนบิล`
+        : `ผู้ใช้ยอมรับส่วนต่าง ${signed(difference, bill.currency)}`,
     });
     status = 'rounded';
   }
@@ -292,7 +352,7 @@ export function computeBillShares(
     if (amount < 0) {
       issues.push({
         code: 'negativeShare',
-        message: `ยอดของ ${memberId} ติดลบ (${formatBaht(amount)}) ตรวจดูส่วนลดอีกครั้ง`,
+        message: `ยอดของ ${memberId} ติดลบ (${formatMoney(amount, bill.currency)}) ตรวจดูส่วนลดอีกครั้ง`,
       });
     }
   }
@@ -301,7 +361,7 @@ export function computeBillShares(
   // ทำหลังปัดเศษ เพื่อให้ audit ยังเห็นว่าเดิมแต่ละคนต้องจ่ายเท่าไหร่
   // ก่อนจะถูกโยนไปรวมที่คนเลี้ยงทั้งก้อน
   if (bill.treatedBy) {
-    running = applyTreat(bill.treatedBy, running, steps, issues, members);
+    running = applyTreat(bill, bill.treatedBy, running, steps, issues, members);
     audit.treatedBy = bill.treatedBy;
   }
 
@@ -355,6 +415,7 @@ function convertShares(
  * คนเลี้ยงไม่จำเป็นต้องกินด้วย — เดินเข้ามาจ่ายให้เฉยๆ ก็ได้ กรณีนั้นจะเพิ่มคีย์ใหม่
  */
 function applyTreat(
+  bill: Bill,
   treaterId: string,
   running: Record<string, Money>,
   steps: AuditStep[],
@@ -384,7 +445,7 @@ function applyTreat(
     amount: moved,
     deltaByMember: delta,
     runningByMember: { ...next },
-    note: `คนอื่นไม่ต้องจ่าย ยอดทั้งหมด ${formatBaht(next[treaterId])} ตกที่คนเลี้ยง`,
+    note: `คนอื่นไม่ต้องจ่าย ยอดทั้งหมด ${formatMoney(next[treaterId], bill.currency)} ตกที่คนเลี้ยง`,
   });
   return next;
 }
@@ -424,7 +485,12 @@ function skippedStep(
  * บิลยังบันทึกไม่ได้เหมือนเดิม แต่ตัวเลขที่เห็นต้องไม่โกหก
  */
 function emptyAudit(bill: Bill): BillAudit {
-  const subtotal = sumMoney(bill.items.map(lineTotalOf));
+  let subtotal = 0;
+  try {
+    subtotal = sumMoney(bill.items.map(lineTotalOf));
+  } catch {
+    // ราคาหรือจำนวนเสียจนคูณไม่ได้ มีข้อความแจ้งอยู่ใน issues แล้ว
+  }
   return {
     steps: [],
     itemBreakdown: [],

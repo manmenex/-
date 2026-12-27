@@ -126,6 +126,10 @@ export function computeOutstanding(input: OutstandingInput): Outstanding {
     for (const [memberId, amount] of Object.entries(detailed.paid)) {
       paidTotals[memberId] = (paidTotals[memberId] ?? 0) + amount;
     }
+    // คำนวณได้ แต่มีชื่อคนที่ไม่อยู่ในทริปแล้ว ต้องบอก ไม่งั้นแผนโอนขึ้น "?" โดยไม่มีคำอธิบาย
+    if (computation.issues.some((issue) => ['unknownMember', 'unknownTreater'].includes(issue.code))) {
+      problems.push(`${bill.title}: มีคนในบิลที่ไม่อยู่ในรายชื่อทริปแล้ว`);
+    }
     grossDebts.push(...detailed.debts);
 
     evaluations.push({

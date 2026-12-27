@@ -1,5 +1,6 @@
-import type { AppData } from '../store/export';
-import type { Bill, Split } from '../core/types';
+import { findBrokenRecord, type AppData } from '../store/export';
+import type { Bill } from '../core/types';
+import { remapSplit } from './remapBill';
 
 /**
  * shareLink.ts — แชร์ทริปเป็นลิงก์อ่านอย่างเดียว
@@ -27,35 +28,36 @@ function buildIdMap(ids: string[], prefix: string): Map<string, string> {
   return new Map(sorted.map((id, index) => [id, `${prefix}${String(index).padStart(width, '0')}`]));
 }
 
-function remapSplit(split: Split, member: (id: string) => string): Split {
-  switch (split.mode) {
-    case 'personal':
-      return { mode: 'personal', memberId: member(split.memberId) };
-    case 'equal':
-      return { mode: 'equal', memberIds: split.memberIds.map(member) };
-    case 'byUnit':
-      return {
-        mode: 'byUnit',
-        units: Object.fromEntries(
-          Object.entries(split.units).map(([id, units]) => [member(id), units]),
-        ),
-      };
-    case 'byRatio':
-      return {
-        mode: 'byRatio',
-        ratios: Object.fromEntries(
-          Object.entries(split.ratios).map(([id, weight]) => [member(id), weight]),
-        ),
-      };
-    case 'excluded':
-      return { mode: 'excluded' };
-  }
+export function compactIds(data: AppData): AppData {
+  return remapIds(data, '');
 }
 
-export function compactIds(data: AppData): AppData {
-  const memberMap = buildIdMap(data.members.map((entry) => entry.id), 'm');
-  const billMap = buildIdMap(data.bills.map((entry) => entry.id), 'b');
-  const tripMap = buildIdMap(data.trips.map((entry) => entry.id), 't');
+/**
+ * ตั้ง id ใหม่ให้ข้อมูลจากลิงก์ก่อนเก็บลงเครื่อง
+ *
+ * ทุกลิงก์ใช้ id สั้นชุดเดียวกันหมด (t00, m00, b00) เก็บลิงก์ที่สองลงเครื่อง
+ * จึงไปทับทริปจากลิงก์แรก แล้วบิลของสองทริปปนกัน
+ * คำนำหน้าคิดจากตัวลิงก์เอง กดเก็บลิงก์เดิมซ้ำจึงได้ทริปเดิม ไม่งอกเป็นสองทริป
+ * และลำดับตอน sort ยังเหมือนเดิม เศษสตางค์จึงไม่ย้ายคน
+ */
+export function adoptIds(data: AppData, token: string): AppData {
+  return remapIds(data, `sh${hashText(token)}-`);
+}
+
+function hashText(text: string): string {
+  let high = 0x811c9dc5;
+  let low = 0x1b873593;
+  for (let i = 0; i < text.length; i += 1) {
+    high = Math.imul(high ^ text.charCodeAt(i), 0x01000193) >>> 0;
+    low = Math.imul(low ^ text.charCodeAt(i), 0x85ebca6b) >>> 0;
+  }
+  return high.toString(36) + low.toString(36);
+}
+
+function remapIds(data: AppData, prefix: string): AppData {
+  const memberMap = buildIdMap(data.members.map((entry) => entry.id), `${prefix}m`);
+  const billMap = buildIdMap(data.bills.map((entry) => entry.id), `${prefix}b`);
+  const tripMap = buildIdMap(data.trips.map((entry) => entry.id), `${prefix}t`);
 
   const member = (id: string) => memberMap.get(id) ?? id;
   const trip = (id: string) => tripMap.get(id) ?? id;
@@ -79,7 +81,7 @@ export function compactIds(data: AppData): AppData {
       tripId: trip(entry.tripId),
       items: entry.items.map((item) => ({
         ...item,
-        id: `i${itemCounter++}`,
+        id: `${prefix}i${itemCounter++}`,
         split: remapSplit(item.split, member),
       })),
       payers: entry.payers.map((payer) => ({ ...payer, memberId: member(payer.memberId) })),
@@ -91,7 +93,7 @@ export function compactIds(data: AppData): AppData {
     })),
     settlements: data.settlements.map((entry, index) => ({
       ...entry,
-      id: `s${index}`,
+      id: `${prefix}s${index}`,
       tripId: trip(entry.tripId),
       fromMemberId: member(entry.fromMemberId),
       toMemberId: member(entry.toMemberId),
@@ -99,7 +101,7 @@ export function compactIds(data: AppData): AppData {
     })),
     waivers: data.waivers.map((entry, index) => ({
       ...entry,
-      id: `w${index}`,
+      id: `${prefix}w${index}`,
       tripId: trip(entry.tripId),
       fromMemberId: member(entry.fromMemberId),
       toMemberId: member(entry.toMemberId),
@@ -155,7 +157,7 @@ export async function decodeShare(token: string): Promise<AppData | null> {
     for (const key of ['trips', 'members', 'bills', 'settlements', 'waivers'] as const) {
       if (!Array.isArray(data?.[key])) return null;
     }
-    return data;
+    return findBrokenRecord(data as unknown as Record<string, unknown[]>) ? null : data;
   } catch {
     return null;
   }
